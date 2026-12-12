@@ -160,7 +160,7 @@ class Lifecycle(RuleBasedStateMachine):
             assert pub is None
 
 
-TestLifecycle = Lifecycle.TestCase
+TestLifecycle = pytest.mark.slow(Lifecycle.TestCase)
 TestLifecycle.settings = settings(
     max_examples=50 if os.getenv("CI") else 8, stateful_step_count=20, deadline=None
 )

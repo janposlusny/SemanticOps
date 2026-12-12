@@ -837,7 +837,64 @@ class SemanticOpsService:
         _require_role(actor, {Role.GOVERNANCE}, "get_acceptance_failure_details")
         return sqlite_cp.get_acceptance_details_raw(self.cp_conn, evidence_id)
 
-    def approve_manifest(  # noqa: C901, PLR0912, PLR0915
+    def _check_approval_evidence(
+        self,
+        manifest: TransformationManifest,
+        contract: TransformationContract,
+        evidence_id: str,
+        dataset_hash: str,
+        publication: PublicationRecord | None,
+    ) -> None:
+        """Check candidate and baseline against the same dataset and evaluator."""
+
+        def checked(eid: str, release_id: str) -> AcceptanceEvidence:
+            evidence = sqlite_cp.get_acceptance_evidence_by_id(self.cp_conn, eid)
+            if evidence is None or evidence.release_id != release_id:
+                raise ValidationPolicyError(f"Acceptance evidence {eid} not bound to {release_id}")
+            if evidence.acceptance_dataset_version != contract.acceptance_dataset_version:
+                raise ValidationPolicyError(
+                    f"Acceptance dataset version mismatch ({evidence.acceptance_dataset_version} "
+                    f"vs {contract.acceptance_dataset_version}). Re-evaluate the release."
+                )
+            if evidence.acceptance_dataset_hash != dataset_hash:
+                raise ValidationPolicyError(
+                    "Acceptance dataset content changed since evaluation "
+                    f"({evidence.acceptance_dataset_hash} vs {dataset_hash}). Re-evaluate."
+                )
+            if evidence.evaluation_impl_version != evaluation_domain.EVALUATION_IMPL_VERSION:
+                raise ValidationPolicyError(
+                    "Evaluation implementation version mismatch "
+                    f"({evidence.evaluation_impl_version} vs "
+                    f"{evaluation_domain.EVALUATION_IMPL_VERSION}). "
+                    "Re-evaluate the release."
+                )
+            return evidence
+
+        candidate = checked(evidence_id, manifest.release_id)
+        baseline = None
+        if publication is not None:
+            current = publication.release_id
+            if manifest.base_release_id != current or candidate.baseline_release_id != current:
+                raise ValidationPolicyError(
+                    f"Acceptance evidence baseline does not match published release {current}. "
+                    "Re-evaluate the release."
+                )
+            if candidate.baseline_evidence_id is not None:
+                baseline = checked(candidate.baseline_evidence_id, current).metrics
+            elif contract.evaluation_thresholds.max_slice_regression:
+                raise ValidationPolicyError(
+                    f"Comparable baseline acceptance evidence required for published release "
+                    f"{current}. Re-evaluate baseline and candidate."
+                )
+
+        # A policy change can invalidate a previously passing evaluation.
+        outcomes, passed = evaluate_gates(candidate.metrics, contract, baseline_metrics=baseline)
+        if not passed:
+            raise ValidationPolicyError(
+                f"Acceptance evidence fails current contract governance gates: {outcomes}"
+            )
+
+    def approve_manifest(
         self,
         actor: ActorContext,
         *,
@@ -852,15 +909,12 @@ class SemanticOpsService:
         _require_role(actor, contract.approval_policy.required_roles, "approve_manifest")
 
         # Read data-plane publication & current dataset hash before acquiring SQLite write lock.
-        current_pub = duckdb_dp.get_current_publication(
-            self.dp_conn, manifest_pre.transformation_id
-        )
+        current_pub = duckdb_dp.get_current_publication(self.dp_conn, contract.transformation_id)
         current_gen = current_pub.generation if current_pub else 0
         acc_path = resolve_acceptance_dataset_path(
             self.datasets_dir, contract.acceptance_dataset_version
         )
         current_dataset_hash = compute_dataset_content_hash(load_eval_dataset(acc_path))
-        expected_impl_version = evaluation_domain.EVALUATION_IMPL_VERSION
         token = f"mat_{plan_id}_{release_id}"[:64]
 
         with sqlite_cp.transaction(self.cp_conn, immediate=True):
@@ -898,73 +952,9 @@ class SemanticOpsService:
                     f"current is {current_gen}"
                 )
 
-            evidence = sqlite_cp.get_acceptance_evidence_by_id(self.cp_conn, evidence_id)
-            if evidence is None or evidence.release_id != release_id:
-                raise ValidationPolicyError(
-                    f"Acceptance evidence {evidence_id} not bound to {release_id}"
-                )
-            if evidence.acceptance_dataset_version != contract.acceptance_dataset_version:
-                raise ValidationPolicyError(
-                    f"Acceptance dataset version mismatch: evidence used "
-                    f"'{evidence.acceptance_dataset_version}', contract requires "
-                    f"'{contract.acceptance_dataset_version}'; new acceptance evaluation required"
-                )
-            if evidence.acceptance_dataset_hash != current_dataset_hash:
-                raise ValidationPolicyError(
-                    "Acceptance dataset content changed since evaluation "
-                    f"(evidence={evidence.acceptance_dataset_hash}, "
-                    f"current={current_dataset_hash}); new acceptance evaluation required"
-                )
-            if evidence.evaluation_impl_version != expected_impl_version:
-                raise ValidationPolicyError(
-                    f"Evaluation implementation version mismatch: evidence used "
-                    f"'{evidence.evaluation_impl_version}', current is '{expected_impl_version}'; "
-                    "new acceptance evaluation required"
-                )
-
-            baseline_ev: AcceptanceEvidence | None = None
-            if current_pub is not None:
-                if (
-                    manifest.base_release_id != current_pub.release_id
-                    or evidence.baseline_release_id != current_pub.release_id
-                ):
-                    raise ValidationPolicyError(
-                        "Acceptance evidence baseline does not match published release "
-                        f"{current_pub.release_id}; new acceptance evaluation required"
-                    )
-                baseline_id = evidence.baseline_evidence_id
-                if baseline_id is None and contract.evaluation_thresholds.max_slice_regression:
-                    raise ValidationPolicyError(
-                        "Comparable baseline acceptance evidence required for published "
-                        f"release {current_pub.release_id}; re-evaluate baseline and candidate"
-                    )
-                if baseline_id is not None:
-                    baseline_ev = sqlite_cp.get_acceptance_evidence_by_id(self.cp_conn, baseline_id)
-                    if (
-                        baseline_ev is None
-                        or baseline_ev.release_id != current_pub.release_id
-                        or baseline_ev.acceptance_dataset_version
-                        != contract.acceptance_dataset_version
-                        or baseline_ev.acceptance_dataset_hash != current_dataset_hash
-                        or baseline_ev.evaluation_impl_version != expected_impl_version
-                    ):
-                        raise ValidationPolicyError(
-                            "Baseline acceptance evidence is missing or incompatible with current "
-                            "dataset/implementation; re-evaluate baseline and candidate"
-                        )
-
-            # Re-evaluate stored aggregate metrics against current governance thresholds without
-            # re-running inference (never blindly trust stored gate_passed).
-            live_outcomes, live_passed = evaluate_gates(
-                evidence.metrics,
-                contract,
-                baseline_metrics=baseline_ev.metrics if baseline_ev else None,
+            self._check_approval_evidence(
+                manifest, contract, evidence_id, current_dataset_hash, current_pub
             )
-            if not live_passed:
-                raise ValidationPolicyError(
-                    f"Acceptance evidence fails current contract governance gates: {live_outcomes}"
-                )
-
             sqlite_cp.update_manifest_state(
                 self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.APPROVED
             )
@@ -1152,7 +1142,50 @@ class SemanticOpsService:
             )
         return covered
 
-    def run_materialisation_for_intent(  # noqa: C901, PLR0915
+    def _check_ownership(
+        self, intent_id: str, worker_id: str | None, claim_generation: int | None
+    ) -> None:
+        if worker_id is not None and claim_generation is not None:
+            sqlite_cp.assert_execution_intent_ownership(
+                self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
+            )
+
+    def _prepare_attempt(
+        self,
+        intent: ExecutionIntent,
+        resolved: ResolvedRelease,
+        worker_id: str | None,
+        claim_generation: int | None,
+    ) -> tuple[ExecutionAttempt, list[PendingRecord]]:
+        """Pin the source and estimate only the revisions still missing from this release."""
+        if worker_id is None or claim_generation is None:
+            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
+        source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
+        snapshot_rows = duckdb_dp.load_snapshot_source_rows(
+            self.dp_conn,
+            source_table=resolved.source_table,
+            source_record_id=resolved.source_record_id,
+            input_fields=resolved.input_fields,
+            source_version=source_ver,
+        )
+        pending_snapshot = records_missing_results(self.dp_conn, snapshot_rows, resolved)
+        attempt = ExecutionAttempt(
+            attempt_id=f"att_{uuid.uuid4().hex[:12]}",
+            execution_plan_id=intent.execution_plan_id,
+            execution_intent_id=intent.intent_id,
+            transformation_id=resolved.transformation_id,
+            release_id=resolved.release_id,
+            source_snapshot_ref=f"source_version:{source_ver}",
+            estimated_cost_usd=micros_to_usd(
+                sum(resolved.reserve_micros(p.payload) for p in pending_snapshot)
+            ),
+            worker_id=worker_id,
+            claim_generation=claim_generation or 0,
+            started_at=utc_now(),
+        )
+        return attempt, pending_snapshot
+
+    def run_materialisation_for_intent(
         self,
         actor: ActorContext,
         *,
@@ -1167,17 +1200,11 @@ class SemanticOpsService:
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
 
-        def check_ownership() -> None:
-            if worker_id is not None and claim_generation is not None:
-                sqlite_cp.assert_execution_intent_ownership(
-                    self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
-                )
-
+        check_ownership = partial(self._check_ownership, intent_id, worker_id, claim_generation)
         check_ownership()
         plan = sqlite_cp.get_execution_plan(self.cp_conn, intent.execution_plan_id)
         manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
         resolved = ResolvedRelease.from_manifest(manifest)
-        infer = classify_fn or _classify
 
         if manifest.state != ManifestState.APPROVED:
             raise StateTransitionError(
@@ -1185,59 +1212,35 @@ class SemanticOpsService:
                 f"(state={manifest.state.value})"
             )
 
-        if worker_id is None or claim_generation is None:
-            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
-        source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
-        snapshot_ref = f"source_version:{source_ver}"
-        snapshot_rows = duckdb_dp.load_snapshot_source_rows(
-            self.dp_conn,
-            source_table=manifest.source_table,
-            source_record_id=manifest.source_record_id,
-            input_fields=manifest.input_fields,
-            source_version=source_ver,
+        attempt, pending_snapshot = self._prepare_attempt(
+            intent, resolved, worker_id, claim_generation
         )
-        pending_snapshot = records_missing_results(self.dp_conn, snapshot_rows, resolved)
-        estimated_cost = micros_to_usd(
-            sum(resolved.reserve_micros(p.payload) for p in pending_snapshot)
+        mark_failed = partial(
+            sqlite_cp.update_execution_intent_status,
+            self.cp_conn,
+            intent_id,
+            "FAILED",
+            expected_worker_id=worker_id,
+            expected_claim_generation=claim_generation,
         )
 
-        attempt = ExecutionAttempt(
-            attempt_id=f"att_{uuid.uuid4().hex[:12]}",
-            execution_plan_id=plan.plan_id,
-            execution_intent_id=intent.intent_id,
-            transformation_id=resolved.transformation_id,
-            release_id=resolved.release_id,
-            source_snapshot_ref=snapshot_ref,
-            estimated_cost_usd=estimated_cost,
-            worker_id=worker_id,
-            claim_generation=claim_generation if claim_generation is not None else 0,
-            started_at=utc_now(),
-        )
-
-        def mark_failed() -> None:
-            sqlite_cp.update_execution_intent_status(
+        renew_lease = (
+            partial(
+                sqlite_cp.renew_execution_intent_lease,
                 self.cp_conn,
                 intent_id,
-                "FAILED",
-                expected_worker_id=worker_id,
-                expected_claim_generation=claim_generation,
+                worker_id=worker_id,
+                claim_generation=claim_generation,
+                lease_seconds=lease_seconds,
             )
-
-        def renew_lease() -> None:
-            if worker_id is not None and claim_generation is not None:
-                sqlite_cp.renew_execution_intent_lease(
-                    self.cp_conn,
-                    intent_id,
-                    worker_id=worker_id,
-                    claim_generation=claim_generation,
-                    lease_seconds=lease_seconds,
-                )
+            if worker_id is not None and claim_generation is not None
+            else None
+        )
 
         def batches() -> Iterator[list[PendingRecord]]:
             yield pending_snapshot
             # Read live data only after every snapshot chunk has been committed.
-            live_rows = self._live_rows(manifest)
-            yield records_missing_results(self.dp_conn, live_rows, resolved)
+            yield records_missing_results(self.dp_conn, self._live_rows(manifest), resolved)
 
         # Start with zero reserved. Each chunk reserves independently.
         ok_init, _ = sqlite_cp.create_attempt_and_reserve_budget(
@@ -1260,7 +1263,8 @@ class SemanticOpsService:
         )
 
         def reserve_chunk(amount: float) -> bool:
-            renew_lease()
+            if renew_lease is not None:
+                renew_lease()
             accepted, remaining = sqlite_cp.reserve_additional_chunk_budget(
                 self.cp_conn,
                 attempt_id=attempt.attempt_id,
@@ -1296,7 +1300,7 @@ class SemanticOpsService:
                 batches(),
                 run_id=attempt.attempt_id,
                 chunk_size=chunk_size,
-                classify_fn=partial(_classify_record, infer=infer),
+                classify_fn=partial(_classify_record, infer=classify_fn or _classify),
                 reserve=reserve_chunk,
                 settle=settle_chunk,
                 check_ownership=check_ownership,
@@ -1309,7 +1313,7 @@ class SemanticOpsService:
             covered = self._check_coverage(live_after, manifest, plan.coverage_tolerance)
 
             finalize(state=AttemptState.SUCCEEDED)
-            if worker_id is not None and claim_generation is not None:
+            if renew_lease is not None:
                 renew_lease()
             else:
                 sqlite_cp.update_execution_intent_status(self.cp_conn, intent_id, "COMPLETED")
@@ -1320,7 +1324,7 @@ class SemanticOpsService:
                 object_id=attempt.attempt_id,
                 details={
                     "release_id": resolved.release_id,
-                    "snapshot_ref": snapshot_ref,
+                    "snapshot_ref": attempt.source_snapshot_ref,
                     "covered": covered,
                     "total_live": len(live_after),
                 },
@@ -1390,15 +1394,9 @@ class SemanticOpsService:
         _require_role(actor, {Role.OPERATOR, Role.REVIEWER, Role.EXECUTION}, "publish_attempt")
         attempt = sqlite_cp.get_execution_attempt(self.cp_conn, attempt_id)
 
-        def check_ownership() -> None:
-            if worker_id is not None and claim_generation is not None:
-                sqlite_cp.assert_execution_intent_ownership(
-                    self.cp_conn,
-                    attempt.execution_intent_id,
-                    worker_id=worker_id,
-                    claim_generation=claim_generation,
-                )
-
+        check_ownership = partial(
+            self._check_ownership, attempt.execution_intent_id, worker_id, claim_generation
+        )
         check_ownership()
         if attempt.state != AttemptState.SUCCEEDED:
             raise StateTransitionError(

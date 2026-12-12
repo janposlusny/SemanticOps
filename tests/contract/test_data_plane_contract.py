@@ -178,12 +178,8 @@ def test_dp_contract_production_overrun_records_actual_spend(tmp_path: Path) -> 
             actual_chunk_spend_usd=0.05,
         )
     duckdb_dp.finish_production_run(dp, run_id="prod_overrun", status="FAILED")
-    row = dp.execute(
-        "SELECT recorded_spend_usd, reserved_budget_usd, status FROM production_runs "
-        "WHERE run_id = 'prod_overrun'"
-    ).fetchone()
-    assert row is not None
-    assert float(row[0]) == pytest.approx(0.05)
-    assert float(row[1]) == pytest.approx(0.0)
-    assert row[2] == "FAILED"
+    run_info = duckdb_dp.get_production_run(dp, "prod_overrun")
+    assert run_info["recorded_spend_usd"] == pytest.approx(0.05)
+    assert run_info["reserved_budget_usd"] == pytest.approx(0.0)
+    assert run_info["status"] == "FAILED"
     dp.close()

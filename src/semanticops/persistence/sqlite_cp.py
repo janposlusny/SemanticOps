@@ -28,6 +28,7 @@ from semanticops.domain.models import (
     InferenceConfig,
     ManifestState,
     PublicationIntent,
+    StaleOwnershipError,
     StateTransitionError,
     TransformationContract,
     TransformationManifest,
@@ -150,11 +151,11 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             reserved_budget_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
             confirmed_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
             uncertain_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
-            reserved_budget_usd REAL NOT NULL DEFAULT 0.0 CHECK (reserved_budget_usd >= 0.0),
-            confirmed_spend_usd REAL NOT NULL DEFAULT 0.0 CHECK (confirmed_spend_usd >= 0.0),
-            uncertain_spend_usd REAL NOT NULL DEFAULT 0.0 CHECK (uncertain_spend_usd >= 0.0),
             cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
             evidence_id TEXT REFERENCES acceptance_evidence(evidence_id),
+            worker_id TEXT,
+            lease_expires_at TEXT,
+            claim_generation INTEGER NOT NULL DEFAULT 1,
             error_message TEXT,
             created_by TEXT NOT NULL,
             created_at TEXT NOT NULL,
@@ -202,6 +203,9 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             authorisation_id TEXT NOT NULL REFERENCES authorisations(authorisation_id),
             idempotency_token TEXT NOT NULL UNIQUE CHECK (length(idempotency_token) <= 64),
             status TEXT NOT NULL CHECK (status IN ('PENDING', 'DISPATCHED', 'COMPLETED', 'FAILED')),
+            claimed_by TEXT,
+            lease_expires_at TEXT,
+            claim_generation INTEGER NOT NULL DEFAULT 0,
             created_by TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
@@ -219,14 +223,13 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             ),
             source_snapshot_ref TEXT,
             estimated_cost_usd REAL NOT NULL,
-            reserved_budget_usd REAL NOT NULL CHECK (reserved_budget_usd >= 0.0),
-            recorded_spend_usd REAL NOT NULL CHECK (recorded_spend_usd >= 0.0),
-            uncertain_spend_usd REAL NOT NULL DEFAULT 0.0 CHECK (uncertain_spend_usd >= 0.0),
             reserved_budget_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
             confirmed_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
             uncertain_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
             cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
             cost_bound_violated_at TEXT,
+            worker_id TEXT,
+            claim_generation INTEGER NOT NULL DEFAULT 0,
             error_message TEXT,
             started_at TEXT,
             finished_at TEXT
@@ -612,9 +615,8 @@ def create_acceptance_evaluation_intent(
                 eval_intent_id, transformation_id, release_id, execution_plan_id,
                 acceptance_dataset_version, status,
                 reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
-                reserved_budget_usd, confirmed_spend_usd, uncertain_spend_usd,
-                cost_bound_violated, evidence_id, error_message,
-                created_by, created_at, finished_at
+                cost_bound_violated, evidence_id, worker_id, lease_expires_at, claim_generation,
+                error_message, created_by, created_at, finished_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -627,11 +629,11 @@ def create_acceptance_evaluation_intent(
                 res_micros,
                 conf_micros,
                 unc_micros,
-                micros_to_usd(res_micros),
-                micros_to_usd(conf_micros),
-                micros_to_usd(unc_micros),
                 1 if intent.cost_bound_violated else 0,
                 intent.evidence_id,
+                intent.worker_id,
+                intent.lease_expires_at.isoformat() if intent.lease_expires_at else None,
+                intent.claim_generation,
                 intent.error_message,
                 intent.created_by,
                 intent.created_at.isoformat(),
@@ -653,25 +655,30 @@ def _row_to_acceptance_intent(row: tuple[Any, ...]) -> AcceptanceEvaluationInten
         uncertain_spend_usd=micros_to_usd(int(row[8])),
         cost_bound_violated=bool(row[9]),
         evidence_id=str(row[10]) if row[10] is not None else None,
-        error_message=str(row[11]) if row[11] is not None else None,
-        created_by=str(row[12]),
-        created_at=datetime.fromisoformat(str(row[13])),
-        finished_at=datetime.fromisoformat(str(row[14])) if row[14] is not None else None,
+        worker_id=str(row[11]) if row[11] is not None else None,
+        lease_expires_at=datetime.fromisoformat(str(row[12])) if row[12] is not None else None,
+        claim_generation=int(row[13]),
+        error_message=str(row[14]) if row[14] is not None else None,
+        created_by=str(row[15]),
+        created_at=datetime.fromisoformat(str(row[16])),
+        finished_at=datetime.fromisoformat(str(row[17])) if row[17] is not None else None,
     )
+
+
+_ACC_INTENT_COLS = """
+    eval_intent_id, transformation_id, release_id, execution_plan_id,
+    acceptance_dataset_version, status,
+    reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+    cost_bound_violated, evidence_id, worker_id, lease_expires_at, claim_generation,
+    error_message, created_by, created_at, finished_at
+""".strip()
 
 
 def get_acceptance_evaluation_intent(
     conn: sqlite3.Connection, eval_intent_id: str
 ) -> AcceptanceEvaluationIntent:
     row = conn.execute(
-        """
-        SELECT eval_intent_id, transformation_id, release_id, execution_plan_id,
-               acceptance_dataset_version, status,
-               reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
-               cost_bound_violated, evidence_id, error_message,
-               created_by, created_at, finished_at
-        FROM acceptance_evaluation_intents WHERE eval_intent_id = ?
-        """,
+        f"SELECT {_ACC_INTENT_COLS} FROM acceptance_evaluation_intents WHERE eval_intent_id = ?",
         (eval_intent_id,),
     ).fetchone()
     if row is None:
@@ -683,12 +690,8 @@ def list_acceptance_evaluation_intents(
     conn: sqlite3.Connection, release_id: str
 ) -> list[AcceptanceEvaluationIntent]:
     rows = conn.execute(
-        """
-        SELECT eval_intent_id, transformation_id, release_id, execution_plan_id,
-               acceptance_dataset_version, status,
-               reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
-               cost_bound_violated, evidence_id, error_message,
-               created_by, created_at, finished_at
+        f"""
+        SELECT {_ACC_INTENT_COLS}
         FROM acceptance_evaluation_intents WHERE release_id = ?
         ORDER BY created_at DESC
         """,
@@ -726,37 +729,112 @@ def has_acceptance_evidence_for_dataset(
     return row is not None
 
 
+def reclaim_expired_acceptance_intents(
+    conn: sqlite3.Connection,
+    *,
+    transformation_id: str | None = None,
+    release_id: str | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Reclaim expired acceptance intents, charging unresolved reserves as uncertain spend."""
+    now_iso = (now or utc_now()).isoformat()
+    clauses = [
+        "status IN ('PENDING', 'RUNNING')",
+        "lease_expires_at IS NOT NULL",
+        "lease_expires_at <= ?",
+    ]
+    params: list[Any] = [now_iso]
+    if transformation_id is not None:
+        clauses.append("transformation_id = ?")
+        params.append(transformation_id)
+    if release_id is not None:
+        clauses.append("release_id = ?")
+        params.append(release_id)
+    where_sql = " AND ".join(clauses)
+    with transaction(conn, immediate=True):
+        cur = conn.execute(
+            f"""
+            UPDATE acceptance_evaluation_intents
+            SET status = 'FAILED',
+                uncertain_spend_micros = uncertain_spend_micros + reserved_budget_micros,
+                reserved_budget_micros = 0,
+                error_message = COALESCE(
+                    error_message, 'Acceptance lease expired (process crash or worker stall)'
+                ),
+                finished_at = ?
+            WHERE {where_sql}
+            """,
+            (now_iso, *params),
+        )
+        return int(cur.rowcount)
+
+
+def renew_acceptance_intent_lease(
+    conn: sqlite3.Connection,
+    eval_intent_id: str,
+    *,
+    worker_id: str,
+    claim_generation: int,
+    lease_seconds: float,
+    now: datetime | None = None,
+) -> None:
+    """Renew an active acceptance intent lease if caller still holds ownership."""
+    new_exp = ((now or utc_now()) + timedelta(seconds=lease_seconds)).isoformat()
+    with transaction(conn, immediate=True):
+        cur = conn.execute(
+            """
+            UPDATE acceptance_evaluation_intents
+            SET lease_expires_at = ?
+            WHERE eval_intent_id = ?
+              AND status = 'RUNNING'
+              AND worker_id = ?
+              AND claim_generation = ?
+            """,
+            (new_exp, eval_intent_id, worker_id, claim_generation),
+        )
+        if cur.rowcount != 1:
+            raise StaleOwnershipError(
+                f"Lost ownership of acceptance evaluation intent {eval_intent_id}"
+            )
+
+
 def complete_acceptance_evaluation_intent(
     conn: sqlite3.Connection,
     eval_intent_id: str,
     *,
     evidence_id: str,
     confirmed_spend_usd: float,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
 ) -> None:
     conf_micros = usd_to_micros_ceil(confirmed_spend_usd)
+    clauses = ["eval_intent_id = ?", "status = 'RUNNING'"]
+    params: list[Any] = [conf_micros, evidence_id, utc_now().isoformat(), eval_intent_id]
+    if expected_worker_id is not None:
+        clauses.append("worker_id = ?")
+        params.append(expected_worker_id)
+    if expected_claim_generation is not None:
+        clauses.append("claim_generation = ?")
+        params.append(expected_claim_generation)
+    where_sql = " AND ".join(clauses)
     with transaction(conn):
-        conn.execute(
-            """
+        cur = conn.execute(
+            f"""
             UPDATE acceptance_evaluation_intents
             SET status = 'COMPLETED',
                 reserved_budget_micros = 0,
-                reserved_budget_usd = 0.0,
                 confirmed_spend_micros = ?,
-                confirmed_spend_usd = ?,
                 uncertain_spend_micros = 0,
-                uncertain_spend_usd = 0.0,
                 evidence_id = ?,
                 finished_at = ?
-            WHERE eval_intent_id = ?
+            WHERE {where_sql}
             """,
-            (
-                conf_micros,
-                micros_to_usd(conf_micros),
-                evidence_id,
-                utc_now().isoformat(),
-                eval_intent_id,
-            ),
+            tuple(params),
         )
+        if cur.rowcount != 1:
+            raise StaleOwnershipError(
+                f"Cannot complete acceptance evaluation intent {eval_intent_id}: stale ownership"
+            )
 
 
 def fail_acceptance_evaluation_intent(
@@ -767,36 +845,46 @@ def fail_acceptance_evaluation_intent(
     uncertain_spend_usd: float,
     error_message: str,
     cost_bound_violated: bool = False,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
 ) -> None:
     conf_micros = usd_to_micros_ceil(confirmed_spend_usd)
     unc_micros = usd_to_micros_ceil(uncertain_spend_usd)
+    clauses = ["eval_intent_id = ?", "status = 'RUNNING'"]
+    params: list[Any] = [
+        conf_micros,
+        unc_micros,
+        1 if cost_bound_violated else 0,
+        error_message,
+        utc_now().isoformat(),
+        eval_intent_id,
+    ]
+    if expected_worker_id is not None:
+        clauses.append("worker_id = ?")
+        params.append(expected_worker_id)
+    if expected_claim_generation is not None:
+        clauses.append("claim_generation = ?")
+        params.append(expected_claim_generation)
+    where_sql = " AND ".join(clauses)
     with transaction(conn):
-        conn.execute(
-            """
+        cur = conn.execute(
+            f"""
             UPDATE acceptance_evaluation_intents
             SET status = 'FAILED',
                 reserved_budget_micros = 0,
-                reserved_budget_usd = 0.0,
                 confirmed_spend_micros = ?,
-                confirmed_spend_usd = ?,
                 uncertain_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 cost_bound_violated = ?,
                 error_message = ?,
                 finished_at = ?
-            WHERE eval_intent_id = ?
+            WHERE {where_sql}
             """,
-            (
-                conf_micros,
-                micros_to_usd(conf_micros),
-                unc_micros,
-                micros_to_usd(unc_micros),
-                1 if cost_bound_violated else 0,
-                error_message,
-                utc_now().isoformat(),
-                eval_intent_id,
-            ),
+            tuple(params),
         )
+        if cur.rowcount != 1:
+            raise StaleOwnershipError(
+                f"Cannot fail acceptance evaluation intent {eval_intent_id}: stale ownership"
+            )
 
 
 def save_acceptance_evidence(
@@ -1032,14 +1120,39 @@ def get_authorisation_for_plan(
     )
 
 
+_EXEC_INTENT_COLS = """
+    intent_id, transformation_id, execution_plan_id, release_id,
+    authorisation_id, idempotency_token, status, claimed_by,
+    lease_expires_at, claim_generation, created_by, created_at
+""".strip()
+
+
+def _row_to_execution_intent(row: tuple[Any, ...]) -> ExecutionIntent:
+    return ExecutionIntent(
+        intent_id=str(row[0]),
+        transformation_id=str(row[1]),
+        execution_plan_id=str(row[2]),
+        release_id=str(row[3]),
+        authorisation_id=str(row[4]),
+        idempotency_token=str(row[5]),
+        status=row[6],
+        claimed_by=str(row[7]) if row[7] is not None else None,
+        lease_expires_at=datetime.fromisoformat(str(row[8])) if row[8] is not None else None,
+        claim_generation=int(row[9]),
+        created_by=str(row[10]),
+        created_at=datetime.fromisoformat(str(row[11])),
+    )
+
+
 def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -> None:
     with transaction(conn):
         conn.execute(
             """
             INSERT INTO execution_intents(
                 intent_id, transformation_id, execution_plan_id, release_id,
-                authorisation_id, idempotency_token, status, created_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                authorisation_id, idempotency_token, status, claimed_by,
+                lease_expires_at, claim_generation, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 intent.intent_id,
@@ -1049,6 +1162,9 @@ def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -
                 intent.authorisation_id,
                 intent.idempotency_token,
                 intent.status,
+                intent.claimed_by,
+                intent.lease_expires_at.isoformat() if intent.lease_expires_at else None,
+                intent.claim_generation,
                 intent.created_by,
                 intent.created_at.isoformat(),
             ),
@@ -1057,80 +1173,38 @@ def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -
 
 def get_execution_intent(conn: sqlite3.Connection, intent_id: str) -> ExecutionIntent:
     row = conn.execute(
-        """
-        SELECT intent_id, transformation_id, execution_plan_id, release_id,
-               authorisation_id, idempotency_token, status, created_by, created_at
-        FROM execution_intents WHERE intent_id = ?
-        """,
+        f"SELECT {_EXEC_INTENT_COLS} FROM execution_intents WHERE intent_id = ?",
         (intent_id,),
     ).fetchone()
     if row is None:
         raise KeyError(f"ExecutionIntent not found: {intent_id}")
-    return ExecutionIntent(
-        intent_id=row[0],
-        transformation_id=row[1],
-        execution_plan_id=row[2],
-        release_id=row[3],
-        authorisation_id=row[4],
-        idempotency_token=row[5],
-        status=row[6],
-        created_by=row[7],
-        created_at=datetime.fromisoformat(row[8]),
-    )
+    return _row_to_execution_intent(row)
 
 
 def get_execution_intent_by_token(
     conn: sqlite3.Connection, idempotency_token: str
 ) -> ExecutionIntent | None:
     row = conn.execute(
-        """
-        SELECT intent_id, transformation_id, execution_plan_id, release_id,
-               authorisation_id, idempotency_token, status, created_by, created_at
-        FROM execution_intents WHERE idempotency_token = ?
-        """,
+        f"SELECT {_EXEC_INTENT_COLS} FROM execution_intents WHERE idempotency_token = ?",
         (idempotency_token,),
     ).fetchone()
     if row is None:
         return None
-    return ExecutionIntent(
-        intent_id=row[0],
-        transformation_id=row[1],
-        execution_plan_id=row[2],
-        release_id=row[3],
-        authorisation_id=row[4],
-        idempotency_token=row[5],
-        status=row[6],
-        created_by=row[7],
-        created_at=datetime.fromisoformat(row[8]),
-    )
+    return _row_to_execution_intent(row)
 
 
 def list_execution_intents(
     conn: sqlite3.Connection, transformation_id: str
 ) -> list[ExecutionIntent]:
     rows = conn.execute(
-        """
-        SELECT intent_id, transformation_id, execution_plan_id, release_id,
-               authorisation_id, idempotency_token, status, created_by, created_at
+        f"""
+        SELECT {_EXEC_INTENT_COLS}
         FROM execution_intents WHERE transformation_id = ?
         ORDER BY created_at DESC
         """,
         (transformation_id,),
     ).fetchall()
-    return [
-        ExecutionIntent(
-            intent_id=r[0],
-            transformation_id=r[1],
-            execution_plan_id=r[2],
-            release_id=r[3],
-            authorisation_id=r[4],
-            idempotency_token=r[5],
-            status=r[6],
-            created_by=r[7],
-            created_at=datetime.fromisoformat(r[8]),
-        )
-        for r in rows
-    ]
+    return [_row_to_execution_intent(r) for r in rows]
 
 
 def update_execution_intent_status(conn: sqlite3.Connection, intent_id: str, status: str) -> None:
@@ -1257,10 +1331,10 @@ def _insert_attempt_row(conn: sqlite3.Connection, attempt: ExecutionAttempt) -> 
         INSERT INTO execution_attempts(
             attempt_id, execution_plan_id, execution_intent_id, transformation_id,
             release_id, state, source_snapshot_ref, estimated_cost_usd,
-            reserved_budget_usd, recorded_spend_usd, uncertain_spend_usd,
             reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
-            cost_bound_violated, cost_bound_violated_at, error_message, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            cost_bound_violated, cost_bound_violated_at, worker_id, claim_generation,
+            error_message, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             attempt.attempt_id,
@@ -1271,14 +1345,13 @@ def _insert_attempt_row(conn: sqlite3.Connection, attempt: ExecutionAttempt) -> 
             attempt.state.value,
             attempt.source_snapshot_ref,
             attempt.estimated_cost_usd,
-            micros_to_usd(res_micros),
-            micros_to_usd(conf_micros),
-            micros_to_usd(unc_micros),
             res_micros,
             conf_micros,
             unc_micros,
             1 if attempt.cost_bound_violated else 0,
             utc_now().isoformat() if attempt.cost_bound_violated else None,
+            attempt.worker_id,
+            attempt.claim_generation,
             attempt.error_message,
             attempt.started_at.isoformat() if attempt.started_at else None,
             attempt.finished_at.isoformat() if attempt.finished_at else None,
@@ -1325,11 +1398,8 @@ def finalize_execution_attempt(
             """
             UPDATE execution_attempts
             SET state = ?,
-                reserved_budget_usd = 0.0,
                 reserved_budget_micros = 0,
-                recorded_spend_usd = ?,
                 confirmed_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 uncertain_spend_micros = ?,
                 error_message = ?,
                 finished_at = ?
@@ -1337,9 +1407,7 @@ def finalize_execution_attempt(
             """,
             (
                 state.value,
-                micros_to_usd(new_conf),
                 new_conf,
-                micros_to_usd(new_unc),
                 new_unc,
                 error_message,
                 utc_now().isoformat(),
@@ -1377,11 +1445,10 @@ def reserve_additional_chunk_budget(
         conn.execute(
             """
             UPDATE execution_attempts
-            SET reserved_budget_micros = ?,
-                reserved_budget_usd = ?
+            SET reserved_budget_micros = ?
             WHERE attempt_id = ?
             """,
-            (new_res, micros_to_usd(new_res), attempt_id),
+            (new_res, attempt_id),
         )
         return True, micros_to_usd(remaining_micros - chunk_micros)
 
@@ -1466,11 +1533,8 @@ def settle_chunk_budget(
             """
             UPDATE execution_attempts
             SET reserved_budget_micros = ?,
-                reserved_budget_usd = ?,
                 confirmed_spend_micros = ?,
-                recorded_spend_usd = ?,
                 uncertain_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 cost_bound_violated = CASE WHEN ? = 1 THEN 1 ELSE cost_bound_violated END,
                 cost_bound_violated_at = CASE
                     WHEN ? = 1 THEN ? ELSE cost_bound_violated_at
@@ -1479,11 +1543,8 @@ def settle_chunk_budget(
             """,
             (
                 new_res,
-                micros_to_usd(new_res),
                 new_conf,
-                micros_to_usd(new_conf),
                 new_unc,
-                micros_to_usd(new_unc),
                 1 if overrun else 0,
                 1 if overrun else 0,
                 now_iso,
@@ -1560,9 +1621,7 @@ def reconcile_attempt_uncertain_spend(
             """
             UPDATE execution_attempts
             SET confirmed_spend_micros = ?,
-                recorded_spend_usd = ?,
                 uncertain_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 cost_bound_violated = CASE WHEN ? = 1 THEN 1 ELSE cost_bound_violated END,
                 cost_bound_violated_at = CASE
                     WHEN ? = 1 THEN ? ELSE cost_bound_violated_at
@@ -1571,9 +1630,7 @@ def reconcile_attempt_uncertain_spend(
             """,
             (
                 new_conf,
-                micros_to_usd(new_conf),
                 new_unc,
-                micros_to_usd(new_unc),
                 1 if overrun else 0,
                 1 if overrun else 0,
                 now_iso,
@@ -1606,7 +1663,8 @@ def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> Executio
         SELECT attempt_id, execution_plan_id, execution_intent_id, transformation_id,
                release_id, state, source_snapshot_ref, estimated_cost_usd,
                reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
-               cost_bound_violated, error_message, started_at, finished_at
+               cost_bound_violated, worker_id, claim_generation,
+               error_message, started_at, finished_at
         FROM execution_attempts WHERE attempt_id = ?
         """,
         (attempt_id,),
@@ -1626,9 +1684,11 @@ def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> Executio
         recorded_spend_usd=micros_to_usd(int(row[9])),
         uncertain_spend_usd=micros_to_usd(int(row[10])),
         cost_bound_violated=bool(row[11]),
-        error_message=row[12],
-        started_at=datetime.fromisoformat(row[13]) if row[13] else None,
-        finished_at=datetime.fromisoformat(row[14]) if row[14] else None,
+        worker_id=row[12],
+        claim_generation=int(row[13]),
+        error_message=row[14],
+        started_at=datetime.fromisoformat(row[15]) if row[15] else None,
+        finished_at=datetime.fromisoformat(row[16]) if row[16] else None,
     )
 
 

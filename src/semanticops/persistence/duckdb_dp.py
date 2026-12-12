@@ -94,9 +94,6 @@ def init_dp_schema(conn: duckdb.DuckDBPyConnection) -> None:
             transformation_id VARCHAR NOT NULL,
             release_id VARCHAR NOT NULL,
             spend_date VARCHAR NOT NULL,
-            reserved_budget_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (reserved_budget_usd >= 0.0),
-            recorded_spend_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (recorded_spend_usd >= 0.0),
-            uncertain_spend_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (uncertain_spend_usd >= 0.0),
             reserved_budget_micros BIGINT NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
             confirmed_spend_micros BIGINT NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
             uncertain_spend_micros BIGINT NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
@@ -400,10 +397,9 @@ def create_production_run(
             """
             INSERT INTO production_runs(
                 run_id, transformation_id, release_id, spend_date,
-                reserved_budget_usd, recorded_spend_usd, uncertain_spend_usd,
                 reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
                 cost_bound_violated, cost_bound_violated_at, status, started_at, finished_at
-            ) VALUES (?, ?, ?, ?, 0.0, 0.0, 0.0, 0, 0, 0, FALSE, NULL, 'RUNNING', ?, NULL)
+            ) VALUES (?, ?, ?, ?, 0, 0, 0, FALSE, NULL, 'RUNNING', ?, NULL)
             """,
             [run_id, transformation_id, release_id, spend_date, utc_now().isoformat()],
         )
@@ -411,6 +407,41 @@ def create_production_run(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+def get_production_run(conn: duckdb.DuckDBPyConnection, run_id: str) -> dict[str, Any]:
+    """Read production run with computed USD values from integer micro-USD columns."""
+    row = conn.execute(
+        """
+        SELECT run_id, transformation_id, release_id, spend_date,
+               reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+               cost_bound_violated, cost_bound_violated_at, status, started_at, finished_at
+        FROM production_runs WHERE run_id = ?
+        """,
+        [run_id],
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Production run not found: {run_id}")
+    res_m = int(row[4])
+    conf_m = int(row[5])
+    unc_m = int(row[6])
+    return {
+        "run_id": str(row[0]),
+        "transformation_id": str(row[1]),
+        "release_id": str(row[2]),
+        "spend_date": str(row[3]),
+        "reserved_budget_micros": res_m,
+        "confirmed_spend_micros": conf_m,
+        "uncertain_spend_micros": unc_m,
+        "reserved_budget_usd": micros_to_usd(res_m),
+        "recorded_spend_usd": micros_to_usd(conf_m),
+        "uncertain_spend_usd": micros_to_usd(unc_m),
+        "cost_bound_violated": bool(row[7]),
+        "cost_bound_violated_at": row[8],
+        "status": str(row[9]),
+        "started_at": row[10],
+        "finished_at": row[11],
+    }
 
 
 def has_production_cost_bound_violation(
@@ -500,11 +531,10 @@ def reserve_production_chunk_budget(
         conn.execute(
             """
             UPDATE production_runs
-            SET reserved_budget_micros = ?,
-                reserved_budget_usd = ?
+            SET reserved_budget_micros = ?
             WHERE run_id = ?
             """,
-            [new_res, micros_to_usd(new_res), run_id],
+            [new_res, run_id],
         )
         conn.execute("COMMIT")
         return True
@@ -589,22 +619,16 @@ def settle_production_chunk_budget(
             """
             UPDATE production_runs
             SET reserved_budget_micros = ?,
-                reserved_budget_usd = ?,
                 confirmed_spend_micros = ?,
-                recorded_spend_usd = ?,
                 uncertain_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 cost_bound_violated = CASE WHEN ? THEN TRUE ELSE cost_bound_violated END,
                 cost_bound_violated_at = CASE WHEN ? THEN ? ELSE cost_bound_violated_at END
             WHERE run_id = ?
             """,
             [
                 new_res,
-                micros_to_usd(new_res),
                 new_conf,
-                micros_to_usd(new_conf),
                 new_unc,
-                micros_to_usd(new_unc),
                 overrun,
                 overrun,
                 now_iso,
@@ -686,18 +710,14 @@ def reconcile_production_uncertain_spend(
             """
             UPDATE production_runs
             SET confirmed_spend_micros = ?,
-                recorded_spend_usd = ?,
                 uncertain_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 cost_bound_violated = CASE WHEN ? THEN TRUE ELSE cost_bound_violated END,
                 cost_bound_violated_at = CASE WHEN ? THEN ? ELSE cost_bound_violated_at END
             WHERE run_id = ?
             """,
             [
                 new_conf,
-                micros_to_usd(new_conf),
                 new_unc,
-                micros_to_usd(new_unc),
                 overrun,
                 overrun,
                 now_iso,
@@ -755,21 +775,16 @@ def finish_production_run(
         conn.execute(
             """
             UPDATE production_runs
-            SET reserved_budget_usd = 0.0,
-                reserved_budget_micros = 0,
+            SET reserved_budget_micros = 0,
                 confirmed_spend_micros = ?,
-                recorded_spend_usd = ?,
                 uncertain_spend_micros = ?,
-                uncertain_spend_usd = ?,
                 status = ?,
                 finished_at = ?
             WHERE run_id = ?
             """,
             [
                 new_conf,
-                micros_to_usd(new_conf),
                 new_unc,
-                micros_to_usd(new_unc),
                 status,
                 utc_now().isoformat(),
                 run_id,

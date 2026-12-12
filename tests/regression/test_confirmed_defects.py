@@ -18,9 +18,10 @@ tests stay valid.
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ from semanticops.domain.models import (
     Role,
     SentimentLabel,
     SentimentOutput,
+    StaleOwnershipError,
     StateTransitionError,
     TransformationContract,
     ValidationPolicyError,
@@ -340,14 +342,15 @@ def test_b_production_partial_spend_is_accounted(tmp_path: Path) -> None:
         # Confirmed plus conservatively accounted spend must cover what was actually incurred.
         assert accounted >= spent["usd"] - 1e-9, (accounted, spent["usd"])
         row = svc.dp_conn.execute(
-            "SELECT reserved_budget_usd, recorded_spend_usd, uncertain_spend_usd, status "
+            "SELECT reserved_budget_micros, confirmed_spend_micros, "
+            "uncertain_spend_micros, status "
             "FROM production_runs WHERE spend_date = ?",
             [day],
         ).fetchone()
         assert row is not None
-        assert float(row[0]) == pytest.approx(0.0)
-        assert float(row[1]) >= spent["usd"] - 1e-9
-        assert float(row[2]) > 0.0
+        assert int(row[0]) == 0
+        assert int(row[1]) >= int(round(spent["usd"] * 1_000_000)) - 1
+        assert int(row[2]) > 0
         assert row[3] == "FAILED"
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
     finally:
@@ -1071,3 +1074,192 @@ def test_s_concurrent_submissions_enforce_atomic_rate_limit(tmp_path: Path) -> N
         if cp_chk is not None:
             cp_chk.close()
         dp_shared.close()
+
+
+def test_s_acceptance_process_crash_systemexit_reclaims_lease_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """Process kill (SystemExit) mid-acceptance leaves lease reclaimable upon expiry."""
+    contract = TransformationContract.from_yaml(ROOT / "contracts" / "customer_sentiment.yaml")
+    ids = local_identities()
+    cp_path = tmp_path / "cp.sqlite"
+    dp_path = tmp_path / "dp.duckdb"
+
+    svc = SemanticOpsService(
+        cp_db_path=cp_path,
+        dp_db_path=dp_path,
+        datasets_dir=ROOT / "datasets",
+        acceptance_lease_seconds=0.05,
+    )
+    svc.register_contract(ids["carol"], contract)
+    svc.seed_source_data(
+        ids["carol"], load_source_jsonl(ROOT / "datasets" / "source_conversations.jsonl")
+    )
+    draft = svc.create_draft(
+        ids["alice"],
+        transformation_id=contract.transformation_id,
+        prompt_text=INITIAL_PROMPT,
+        inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+    )
+    calls = {"n": 0}
+
+    def crash_on_3(
+        text: str, language: str, prompt_text: str, config: InferenceConfig
+    ) -> InferenceResult:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise SystemExit(1)
+        return classify_text(text=text, language=language, prompt_text=prompt_text, config=config)
+
+    try:
+        with pytest.raises(SystemExit):
+            svc.submit_manifest_and_plan(
+                ids["alice"],
+                draft_id=draft.draft_id,
+                authorised_budget_usd=5.0,
+                classify_fn=crash_on_3,
+            )
+    finally:
+        svc.close()
+
+    # Wait briefly past the 50ms lease expiry, then simulate service restart and resubmission.
+    time.sleep(0.08)
+    svc2 = SemanticOpsService(
+        cp_db_path=cp_path,
+        dp_db_path=dp_path,
+        datasets_dir=ROOT / "datasets",
+    )
+    try:
+        manifests = sqlite_cp.list_manifests(svc2.cp_conn, contract.transformation_id)
+        assert len(manifests) == 1
+        rel_id = manifests[0].release_id
+        before = sqlite_cp.list_acceptance_evaluation_intents(svc2.cp_conn, rel_id)
+        assert len(before) == 1 and before[0].status == "RUNNING"
+        prior_reserve = before[0].reserved_budget_usd
+        assert prior_reserve > 0.0
+
+        # Active-lease check with a future non-expired intent: verify active leases still block.
+        m_resub, ev_resub, plan_resub = svc2.submit_manifest_and_plan(
+            ids["alice"],
+            draft_id=draft.draft_id,
+            authorised_budget_usd=5.0,
+        )
+        assert m_resub.release_id == rel_id
+        assert ev_resub.gate_passed is True
+
+        after = sqlite_cp.list_acceptance_evaluation_intents(svc2.cp_conn, rel_id)
+        assert len(after) == 2
+        failed_old = next(i for i in after if i.eval_intent_id == before[0].eval_intent_id)
+        assert failed_old.status == "FAILED"
+        assert failed_old.reserved_budget_usd == 0.0
+        assert failed_old.uncertain_spend_usd == pytest.approx(prior_reserve)
+
+        completed_new = next(i for i in after if i.eval_intent_id != before[0].eval_intent_id)
+        assert completed_new.status == "COMPLETED"
+        assert completed_new.evidence_id == ev_resub.evidence_id
+
+        _, intent = svc2.approve_manifest(
+            ids["bob"],
+            release_id=m_resub.release_id,
+            plan_id=plan_resub.plan_id,
+            evidence_id=ev_resub.evidence_id,
+            reason="Approve recovered submission after SystemExit crash",
+        )
+        att = svc2.run_materialisation_for_intent(ids["exec"], intent_id=intent.intent_id)
+        pub = svc2.publish_attempt(ids["carol"], attempt_id=att.attempt_id)
+        assert pub.generation == 1
+        assert_invariants(svc2.cp_conn, svc2.dp_conn, contract)
+    finally:
+        svc2.close()
+
+
+def test_s_acceptance_active_lease_blocks_and_stale_runner_is_fenced(tmp_path: Path) -> None:
+    """While acceptance lease is active, duplicate submission is rejected; expired runner fenced."""
+    contract = TransformationContract.from_yaml(ROOT / "contracts" / "customer_sentiment.yaml")
+    ids = local_identities()
+    svc = SemanticOpsService(
+        cp_db_path=tmp_path / "cp.sqlite",
+        dp_db_path=tmp_path / "dp.duckdb",
+        datasets_dir=ROOT / "datasets",
+        acceptance_lease_seconds=300.0,
+    )
+    try:
+        svc.register_contract(ids["carol"], contract)
+        svc.seed_source_data(
+            ids["carol"], load_source_jsonl(ROOT / "datasets" / "source_conversations.jsonl")
+        )
+        draft = svc.create_draft(
+            ids["alice"],
+            transformation_id=contract.transformation_id,
+            prompt_text=INITIAL_PROMPT,
+            inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+        )
+        # Crash with BaseException so RUNNING intent keeps an active 300s lease.
+        calls = {"n": 0}
+
+        def crash_on_2(
+            text: str, language: str, prompt_text: str, config: InferenceConfig
+        ) -> InferenceResult:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise KeyboardInterrupt("simulated kill")
+            return classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+
+        with pytest.raises(KeyboardInterrupt):
+            svc.submit_manifest_and_plan(
+                ids["alice"],
+                draft_id=draft.draft_id,
+                authorised_budget_usd=5.0,
+                classify_fn=crash_on_2,
+            )
+
+        manifests = sqlite_cp.list_manifests(svc.cp_conn, contract.transformation_id)
+        rel_id = manifests[0].release_id
+        crashed_intent = sqlite_cp.list_acceptance_evaluation_intents(svc.cp_conn, rel_id)[0]
+        assert crashed_intent.status == "RUNNING"
+
+        # Active lease prevents concurrent resubmission.
+        with pytest.raises(StateTransitionError, match="already exists"):
+            svc.submit_manifest_and_plan(
+                ids["alice"], draft_id=draft.draft_id, authorised_budget_usd=5.0
+            )
+
+        # Operator reclaims once lease window elapses.
+        reclaimed = svc.reclaim_expired_acceptance_intents(
+            ids["carol"],
+            release_id=rel_id,
+            now=crashed_intent.created_at + timedelta(minutes=10),
+        )
+        assert reclaimed == 1
+
+        # Old runner trying to complete or fail the reclaimed intent raises StaleOwnershipError.
+        with pytest.raises(StaleOwnershipError):
+            sqlite_cp.complete_acceptance_evaluation_intent(
+                svc.cp_conn,
+                crashed_intent.eval_intent_id,
+                evidence_id="ev_stale",
+                confirmed_spend_usd=0.001,
+                expected_worker_id=crashed_intent.worker_id,
+                expected_claim_generation=crashed_intent.claim_generation,
+            )
+        with pytest.raises(StaleOwnershipError):
+            sqlite_cp.fail_acceptance_evaluation_intent(
+                svc.cp_conn,
+                crashed_intent.eval_intent_id,
+                confirmed_spend_usd=0.001,
+                uncertain_spend_usd=0.0,
+                error_message="stale fail",
+                expected_worker_id=crashed_intent.worker_id,
+                expected_claim_generation=crashed_intent.claim_generation,
+            )
+
+        # Resubmission now succeeds cleanly.
+        _, ev, _ = svc.submit_manifest_and_plan(
+            ids["alice"], draft_id=draft.draft_id, authorised_budget_usd=5.0
+        )
+        assert ev.gate_passed is True
+        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+    finally:
+        svc.close()

@@ -88,6 +88,10 @@ class CostBoundViolationError(ValidationPolicyError):
     """Raised when provider expenditure exceeds its reserved worst-case bound."""
 
 
+class StaleOwnershipError(RuntimeError):
+    """Raised when a worker or acceptance runner attempts a mutation after losing its lease."""
+
+
 class FieldSpec(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -441,6 +445,9 @@ class ExecutionIntent(BaseModel):
     authorisation_id: str
     idempotency_token: str = Field(max_length=64)
     status: Literal["PENDING", "DISPATCHED", "COMPLETED", "FAILED"] = "PENDING"
+    claimed_by: str | None = None
+    lease_expires_at: datetime | None = None
+    claim_generation: int = 0
     created_by: str
     created_at: datetime
 
@@ -458,6 +465,8 @@ class ExecutionAttempt(BaseModel):
     recorded_spend_usd: float = 0.0
     uncertain_spend_usd: float = 0.0
     cost_bound_violated: bool = False
+    worker_id: str | None = None
+    claim_generation: int = 0
     error_message: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -527,6 +536,9 @@ class AcceptanceEvaluationIntent(BaseModel):
     uncertain_spend_usd: float = 0.0
     cost_bound_violated: bool = False
     evidence_id: str | None = None
+    worker_id: str | None = None
+    lease_expires_at: datetime | None = None
+    claim_generation: int = 1
     error_message: str | None = None
     created_by: str
     created_at: datetime

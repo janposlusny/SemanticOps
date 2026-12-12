@@ -6,7 +6,7 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,6 +43,7 @@ from semanticops.domain.models import (
     PublicationRecord,
     Role,
     StakeholderAcceptanceView,
+    StaleOwnershipError,
     StateTransitionError,
     TransformationContract,
     TransformationManifest,
@@ -152,6 +153,7 @@ class SemanticOpsService:
         dp_db_path: Path,
         datasets_dir: Path,
         mlflow_dir: Path | None = None,
+        acceptance_lease_seconds: float = 300.0,
     ) -> None:
         self.cp_conn = sqlite_cp.connect_cp(cp_db_path)
         sqlite_cp.init_cp_schema(self.cp_conn)
@@ -159,6 +161,7 @@ class SemanticOpsService:
         duckdb_dp.init_dp_schema(self.dp_conn)
         self.datasets_dir = datasets_dir
         self.mlflow_dir = mlflow_dir
+        self.acceptance_lease_seconds = acceptance_lease_seconds
 
     def close(self) -> None:
         self.cp_conn.close()
@@ -439,6 +442,27 @@ class SemanticOpsService:
         )
         return run
 
+    def reclaim_expired_acceptance_intents(
+        self,
+        actor: ActorContext,
+        *,
+        transformation_id: str | None = None,
+        release_id: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Reclaim expired acceptance evaluation leases (converting reserves to uncertain spend)."""
+        _require_role(
+            actor,
+            {Role.OPERATOR, Role.EXECUTION, Role.GOVERNANCE},
+            "reclaim_expired_acceptance_intents",
+        )
+        return sqlite_cp.reclaim_expired_acceptance_intents(
+            self.cp_conn,
+            transformation_id=transformation_id,
+            release_id=release_id,
+            now=now,
+        )
+
     def _execute_acceptance_evaluation(
         self,
         *,
@@ -510,6 +534,8 @@ class SemanticOpsService:
                 uncertain_spend_usd=micros_to_usd(uncertain_micros),
                 error_message=str(exc),
                 cost_bound_violated=False,
+                expected_worker_id=eval_intent.worker_id,
+                expected_claim_generation=eval_intent.claim_generation,
             )
             raise
 
@@ -526,6 +552,8 @@ class SemanticOpsService:
                 uncertain_spend_usd=0.0,
                 error_message=msg,
                 cost_bound_violated=True,
+                expected_worker_id=eval_intent.worker_id,
+                expected_claim_generation=eval_intent.claim_generation,
             )
             self._audit(
                 transformation_id=manifest.transformation_id,
@@ -582,6 +610,8 @@ class SemanticOpsService:
                     eval_intent.eval_intent_id,
                     evidence_id=evidence.evidence_id,
                     confirmed_spend_usd=micros_to_usd(confirmed_micros),
+                    expected_worker_id=eval_intent.worker_id,
+                    expected_claim_generation=eval_intent.claim_generation,
                 )
                 self._audit(
                     transformation_id=manifest.transformation_id,
@@ -595,6 +625,8 @@ class SemanticOpsService:
                         "gate_passed": evidence.gate_passed,
                     },
                 )
+        except StaleOwnershipError:
+            raise
         except Exception as exc:
             sqlite_cp.fail_acceptance_evaluation_intent(
                 self.cp_conn,
@@ -603,6 +635,8 @@ class SemanticOpsService:
                 uncertain_spend_usd=0.0,
                 error_message=str(exc),
                 cost_bound_violated=False,
+                expected_worker_id=eval_intent.worker_id,
+                expected_claim_generation=eval_intent.claim_generation,
             )
             raise
 
@@ -661,6 +695,9 @@ class SemanticOpsService:
                 existing = None
 
             now = utc_now()
+            sqlite_cp.reclaim_expired_acceptance_intents(
+                self.cp_conn, release_id=release_id, now=now
+            )
             is_recovery_or_new = False
             if existing is None:
                 is_recovery_or_new = True
@@ -792,6 +829,7 @@ class SemanticOpsService:
                 )
                 sqlite_cp.save_execution_plan(self.cp_conn, plan)
 
+            lease_secs = float(getattr(self, "acceptance_lease_seconds", 300.0))
             eval_intent = AcceptanceEvaluationIntent(
                 eval_intent_id=f"evint_{uuid.uuid4().hex[:12]}",
                 transformation_id=contract.transformation_id,
@@ -800,6 +838,9 @@ class SemanticOpsService:
                 acceptance_dataset_version=acceptance_dataset_version,
                 status="RUNNING",
                 reserved_budget_usd=micros_to_usd(eval_reserve_micros),
+                worker_id=f"acc_{uuid.uuid4().hex[:8]}",
+                lease_expires_at=now + timedelta(seconds=lease_secs),
+                claim_generation=1,
                 created_by=actor.user_id,
                 created_at=now,
             )
@@ -838,8 +879,12 @@ class SemanticOpsService:
             contract=contract,
         )
 
-        # Transaction 1: reserve rate-limit slot + evaluation intent.
+        # Transaction 1: reclaim expired leases, reserve rate-limit slot + evaluation intent.
         with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            now = utc_now()
+            sqlite_cp.reclaim_expired_acceptance_intents(
+                self.cp_conn, release_id=manifest.release_id, now=now
+            )
             recent_runs = sqlite_cp.count_recent_acceptance_runs(
                 self.cp_conn,
                 manifest.transformation_id,
@@ -852,6 +897,7 @@ class SemanticOpsService:
                     f"{contract.acceptance_rate_limit.max_runs} runs in "
                     f"{contract.acceptance_rate_limit.window_hours}h)"
                 )
+            lease_secs = float(getattr(self, "acceptance_lease_seconds", 300.0))
             eval_intent = AcceptanceEvaluationIntent(
                 eval_intent_id=f"evint_{uuid.uuid4().hex[:12]}",
                 transformation_id=manifest.transformation_id,
@@ -860,8 +906,11 @@ class SemanticOpsService:
                 acceptance_dataset_version=acceptance_dataset_version,
                 status="RUNNING",
                 reserved_budget_usd=micros_to_usd(eval_reserve_micros),
+                worker_id=f"acc_{uuid.uuid4().hex[:8]}",
+                lease_expires_at=now + timedelta(seconds=lease_secs),
+                claim_generation=1,
                 created_by=actor.user_id,
-                created_at=utc_now(),
+                created_at=now,
             )
             sqlite_cp.create_acceptance_evaluation_intent(self.cp_conn, eval_intent)
 

@@ -513,3 +513,21 @@ class AuditEvent(BaseModel):
     object_id: str
     details_json: str
     created_at: datetime
+
+
+class AcceptanceEvaluationIntent(BaseModel):
+    eval_intent_id: str
+    transformation_id: str
+    release_id: str
+    execution_plan_id: str | None = None
+    acceptance_dataset_version: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"] = "PENDING"
+    reserved_budget_usd: float = 0.0
+    confirmed_spend_usd: float = 0.0
+    uncertain_spend_usd: float = 0.0
+    cost_bound_violated: bool = False
+    evidence_id: str | None = None
+    error_message: str | None = None
+    created_by: str
+    created_at: datetime
+    finished_at: datetime | None = None

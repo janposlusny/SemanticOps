@@ -29,9 +29,10 @@ from unittest import mock
 import pytest
 
 import semanticops.pipeline as pipeline_mod
-from semanticops.cli import UPDATED_PROMPT
+from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
+    AcceptanceRateLimit,
     ActorContext,
     AttemptState,
     CostBoundViolationError,
@@ -43,6 +44,7 @@ from semanticops.domain.models import (
     SentimentOutput,
     StateTransitionError,
     TransformationContract,
+    ValidationPolicyError,
     local_identities,
     utc_now,
 )
@@ -708,3 +710,364 @@ def test_b_concurrent_chunk_reservations_and_fixed_point_micros(tmp_path: Path) 
         assert rem == pytest.approx(0.10)
     finally:
         c_chk.close()
+
+
+# ---------------------------------------------------------------------------
+# Recoverable two-transaction submission & acceptance evaluation (§3.2)
+# ---------------------------------------------------------------------------
+
+
+def test_s_two_tx_submission_runs_outside_db_tx_and_recovers_failures(tmp_path: Path) -> None:
+    """Verify Tx1 -> external inference (non-tx) -> Tx2 + recovery before/during/after."""
+    contract = TransformationContract.from_yaml(ROOT / "contracts" / "customer_sentiment.yaml")
+    ids = local_identities()
+    svc = SemanticOpsService(
+        cp_db_path=tmp_path / "cp.sqlite",
+        dp_db_path=tmp_path / "dp.duckdb",
+        datasets_dir=ROOT / "datasets",
+    )
+    try:
+        svc.register_contract(ids["carol"], contract)
+        svc.seed_source_data(
+            ids["carol"], load_source_jsonl(ROOT / "datasets" / "source_conversations.jsonl")
+        )
+        draft = svc.create_draft(
+            ids["alice"],
+            transformation_id=contract.transformation_id,
+            prompt_text=UPDATED_PROMPT,
+            inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+        )
+
+        # Publish gen 1 baseline first so resubmissions have a base_release_id.
+        d_base = svc.create_draft(
+            ids["alice"],
+            transformation_id=contract.transformation_id,
+            prompt_text=INITIAL_PROMPT,
+            inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+        )
+        m1, ev1, p1 = svc.submit_manifest_and_plan(
+            ids["alice"], draft_id=d_base.draft_id, authorised_budget_usd=5.0
+        )
+        _, i1 = svc.approve_manifest(
+            ids["bob"],
+            release_id=m1.release_id,
+            plan_id=p1.plan_id,
+            evidence_id=ev1.evidence_id,
+            reason="baseline",
+        )
+        att1 = svc.run_materialisation_for_intent(ids["exec"], intent_id=i1.intent_id)
+        svc.publish_attempt(ids["carol"], attempt_id=att1.attempt_id)
+
+        # Raise right after Tx1 before inference starts (via baseline evidence lookup).
+        with mock.patch.object(
+            sqlite_cp,
+            "get_latest_acceptance_evidence",
+            side_effect=RuntimeError("pre-inference failure"),
+        ):
+            with pytest.raises(RuntimeError, match="pre-inference failure"):
+                svc.submit_manifest_and_plan(
+                    ids["alice"], draft_id=draft.draft_id, authorised_budget_usd=5.0
+                )
+
+        # Candidate is SUBMITTED from Tx1, 0 spend on intent, 0 rate-limit burn, not approvable.
+        rel_id = sqlite_cp.list_manifests(svc.cp_conn, contract.transformation_id)[0].release_id
+        intents_pre = sqlite_cp.list_acceptance_evaluation_intents(svc.cp_conn, rel_id)
+        assert len(intents_pre) == 1
+        assert intents_pre[0].status == "FAILED"
+        assert intents_pre[0].confirmed_spend_usd == pytest.approx(0.0)
+        assert intents_pre[0].uncertain_spend_usd == pytest.approx(0.0)
+        with pytest.raises(ValidationPolicyError, match="Acceptance evidence"):
+            plan_pre = sqlite_cp.get_plan_for_release(svc.cp_conn, rel_id)
+            assert plan_pre is not None
+            svc.approve_manifest(
+                ids["bob"],
+                release_id=rel_id,
+                plan_id=plan_pre.plan_id,
+                evidence_id="ev_nonexistent",
+                reason="must fail without evidence",
+            )
+
+        # 2. Failure DURING inference (4th call raises — Regression B for acceptance).
+        calls = {"n": 0, "usd": 0.0, "saw_open_tx": False}
+
+        def _flaky_acc(
+            text: str, language: str, prompt_text: str, config: InferenceConfig
+        ) -> InferenceResult:
+            if svc.cp_conn.in_transaction:
+                calls["saw_open_tx"] = True
+            calls["n"] += 1
+            if calls["n"] == 4:
+                raise RuntimeError("acceptance provider timeout")
+            res = classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+            calls["usd"] += res.cost_usd
+            return res
+
+        with pytest.raises(RuntimeError, match="acceptance provider timeout"):
+            svc.submit_manifest_and_plan(
+                ids["alice"],
+                draft_id=draft.draft_id,
+                authorised_budget_usd=5.0,
+                classify_fn=_flaky_acc,
+            )
+        assert calls["saw_open_tx"] is False
+        intents_mid = sqlite_cp.list_acceptance_evaluation_intents(svc.cp_conn, rel_id)
+        assert len(intents_mid) == 2
+        assert intents_mid[0].status == "FAILED"
+        assert intents_mid[0].confirmed_spend_usd == pytest.approx(calls["usd"])
+        assert intents_mid[0].uncertain_spend_usd > 0.0
+        assert intents_mid[0].reserved_budget_usd == pytest.approx(0.0)
+        assert sqlite_cp.get_latest_acceptance_evidence(svc.cp_conn, rel_id) is None
+
+        # 3. Failure AFTER inference BEFORE evidence persistence (Tx2 rolls back completely).
+        calls_tx2 = {"usd": 0.0, "saw_open_tx": False}
+
+        def _ok_track(
+            text: str, language: str, prompt_text: str, config: InferenceConfig
+        ) -> InferenceResult:
+            if svc.cp_conn.in_transaction:
+                calls_tx2["saw_open_tx"] = True
+            res = classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+            calls_tx2["usd"] += res.cost_usd
+            return res
+
+        with mock.patch.object(
+            sqlite_cp, "save_acceptance_evidence", side_effect=RuntimeError("tx2 evidence db error")
+        ):
+            with pytest.raises(RuntimeError, match="tx2 evidence db error"):
+                svc.submit_manifest_and_plan(
+                    ids["alice"],
+                    draft_id=draft.draft_id,
+                    authorised_budget_usd=5.0,
+                    classify_fn=_ok_track,
+                )
+        assert calls_tx2["saw_open_tx"] is False
+        assert sqlite_cp.get_latest_acceptance_evidence(svc.cp_conn, rel_id) is None
+        intents_after_tx2 = sqlite_cp.list_acceptance_evaluation_intents(svc.cp_conn, rel_id)
+        assert len(intents_after_tx2) == 3
+        assert intents_after_tx2[0].status == "FAILED"
+        assert intents_after_tx2[0].confirmed_spend_usd == pytest.approx(calls_tx2["usd"])
+        assert intents_after_tx2[0].uncertain_spend_usd == pytest.approx(0.0)
+
+        # 4. Clean recovery reuses the exact same manifest and execution plan with zero duplicates.
+        manifest, ev, plan = svc.submit_manifest_and_plan(
+            ids["alice"],
+            draft_id=draft.draft_id,
+            authorised_budget_usd=5.0,
+            classify_fn=_ok_track,
+        )
+        assert manifest.release_id == rel_id
+        assert plan.plan_id == plan_pre.plan_id
+        intents_done = sqlite_cp.list_acceptance_evaluation_intents(svc.cp_conn, rel_id)
+        assert intents_done[0].status == "COMPLETED"
+        assert intents_done[0].evidence_id == ev.evidence_id
+        assert len(sqlite_cp.list_manifests(svc.cp_conn, contract.transformation_id)) == 2
+        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+    finally:
+        svc.close()
+
+
+def test_s_acceptance_overrun_records_actual_spend_and_blocks_approval(tmp_path: Path) -> None:
+    """Regression C for acceptance: overrun records actual spend and blocks approval."""
+    svc, contract, ids, manifest, evidence, plan = _submitted(tmp_path)
+    draft_ov = svc.create_draft(
+        ids["alice"],
+        transformation_id=contract.transformation_id,
+        prompt_text=UPDATED_PROMPT + "\n# acc overrun",
+        inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+    )
+
+    def _overpriced_acc(
+        text: str, language: str, prompt_text: str, config: InferenceConfig
+    ) -> InferenceResult:
+        return InferenceResult(
+            output=SentimentOutput(sentiment=SentimentLabel.NEUTRAL, explanation="ok"),
+            error_code=None,
+            prompt_tokens=100,
+            completion_tokens=20,
+            cost_usd=0.50,
+            latency_ms=1.0,
+        )
+
+    try:
+        with pytest.raises(CostBoundViolationError, match="Acceptance inference spend"):
+            svc.submit_manifest_and_plan(
+                ids["alice"],
+                draft_id=draft_ov.draft_id,
+                authorised_budget_usd=5.0,
+                classify_fn=_overpriced_acc,
+            )
+        manifests = sqlite_cp.list_manifests(svc.cp_conn, contract.transformation_id)
+        ov_rel = [m for m in manifests if m.release_id != manifest.release_id][0]
+        intents = sqlite_cp.list_acceptance_evaluation_intents(svc.cp_conn, ov_rel.release_id)
+        assert len(intents) == 1
+        assert intents[0].status == "FAILED"
+        assert intents[0].cost_bound_violated is True
+        assert intents[0].confirmed_spend_usd == pytest.approx(7.0)
+        assert sqlite_cp.get_latest_acceptance_evidence(svc.cp_conn, ov_rel.release_id) is None
+
+        ov_plan = sqlite_cp.get_plan_for_release(svc.cp_conn, ov_rel.release_id)
+        assert ov_plan is not None
+        with pytest.raises(ValidationPolicyError):
+            svc.approve_manifest(
+                ids["bob"],
+                release_id=ov_rel.release_id,
+                plan_id=ov_plan.plan_id,
+                evidence_id="ev_missing",
+                reason="must refuse",
+            )
+        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+    finally:
+        svc.close()
+
+
+def test_s_content_addressed_resubmission_after_generation_advances(tmp_path: Path) -> None:
+    """Stale unpublished content-addressed manifest can be resubmitted with a fresh plan."""
+    contract = TransformationContract.from_yaml(ROOT / "contracts" / "customer_sentiment.yaml")
+    ids = local_identities()
+    svc = SemanticOpsService(
+        cp_db_path=tmp_path / "cp.sqlite",
+        dp_db_path=tmp_path / "dp.duckdb",
+        datasets_dir=ROOT / "datasets",
+    )
+    try:
+        svc.register_contract(ids["carol"], contract)
+        svc.seed_source_data(
+            ids["carol"], load_source_jsonl(ROOT / "datasets" / "source_conversations.jsonl")
+        )
+        # Candidate B submitted at generation=0.
+        d_cand = svc.create_draft(
+            ids["alice"],
+            transformation_id=contract.transformation_id,
+            prompt_text=UPDATED_PROMPT,
+            inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+        )
+        m_cand, ev_old, plan_old = svc.submit_manifest_and_plan(
+            ids["alice"], draft_id=d_cand.draft_id, authorised_budget_usd=5.0
+        )
+        assert plan_old.expected_publication_generation == 0
+
+        # Meanwhile baseline A publishes -> generation moves to 1, making plan_old stale.
+        d_base = svc.create_draft(
+            ids["alice"],
+            transformation_id=contract.transformation_id,
+            prompt_text=INITIAL_PROMPT,
+            inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+        )
+        m1, ev1, p1 = svc.submit_manifest_and_plan(
+            ids["alice"], draft_id=d_base.draft_id, authorised_budget_usd=5.0
+        )
+        _, i1 = svc.approve_manifest(
+            ids["bob"],
+            release_id=m1.release_id,
+            plan_id=p1.plan_id,
+            evidence_id=ev1.evidence_id,
+            reason="publish gen 1",
+        )
+        att1 = svc.run_materialisation_for_intent(ids["exec"], intent_id=i1.intent_id)
+        svc.publish_attempt(ids["carol"], attempt_id=att1.attempt_id)
+
+        with pytest.raises(StateTransitionError, match="Stale plan"):
+            svc.approve_manifest(
+                ids["bob"],
+                release_id=m_cand.release_id,
+                plan_id=plan_old.plan_id,
+                evidence_id=ev_old.evidence_id,
+                reason="stale",
+            )
+
+        # Resubmit same content-addressed candidate -> same release_id, new plan for gen=1!
+        m_resub, ev_new, plan_new = svc.submit_manifest_and_plan(
+            ids["alice"], draft_id=d_cand.draft_id, authorised_budget_usd=5.0
+        )
+        assert m_resub.release_id == m_cand.release_id
+        assert plan_new.plan_id != plan_old.plan_id
+        assert plan_new.expected_publication_generation == 1
+
+        _, i_new = svc.approve_manifest(
+            ids["bob"],
+            release_id=m_resub.release_id,
+            plan_id=plan_new.plan_id,
+            evidence_id=ev_new.evidence_id,
+            reason="approve resubmitted candidate",
+        )
+        att_new = svc.run_materialisation_for_intent(ids["exec"], intent_id=i_new.intent_id)
+        pub2 = svc.publish_attempt(ids["carol"], attempt_id=att_new.attempt_id)
+        assert pub2.generation == 2
+        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+    finally:
+        svc.close()
+
+
+def test_s_concurrent_submissions_enforce_atomic_rate_limit(tmp_path: Path) -> None:
+    """Two concurrent submissions against max_runs=1 allow at most one without orphans."""
+    contract = TransformationContract.from_yaml(
+        ROOT / "contracts" / "customer_sentiment.yaml"
+    ).model_copy(update={"acceptance_rate_limit": AcceptanceRateLimit(max_runs=1, window_hours=24)})
+    ids = local_identities()
+    svc = SemanticOpsService(
+        cp_db_path=tmp_path / "cp.sqlite",
+        dp_db_path=tmp_path / "dp.duckdb",
+        datasets_dir=ROOT / "datasets",
+    )
+    svc.register_contract(ids["carol"], contract)
+    svc.seed_source_data(
+        ids["carol"], load_source_jsonl(ROOT / "datasets" / "source_conversations.jsonl")
+    )
+    d1 = svc.create_draft(
+        ids["alice"],
+        transformation_id=contract.transformation_id,
+        prompt_text=INITIAL_PROMPT,
+        inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+    )
+    d2 = svc.create_draft(
+        ids["alice"],
+        transformation_id=contract.transformation_id,
+        prompt_text=UPDATED_PROMPT,
+        inference_config=InferenceConfig(model_endpoint="local-rule-classifier-v1"),
+    )
+    cp_path = tmp_path / "cp.sqlite"
+    dp_path = tmp_path / "dp.duckdb"
+    svc.close()
+
+    dp_shared = duckdb_dp.connect_dp(dp_path)
+    barrier = threading.Barrier(2)
+
+    def _submit(draft_id: str) -> str:
+        cp_local = sqlite_cp.connect_cp(cp_path)
+        dp_cursor = dp_shared.cursor()
+        s = SemanticOpsService.__new__(SemanticOpsService)
+        s.cp_conn = cp_local
+        s.dp_conn = dp_cursor
+        s.datasets_dir = ROOT / "datasets"
+        s.mlflow_dir = None
+        try:
+            barrier.wait(timeout=10)
+            s.submit_manifest_and_plan(ids["alice"], draft_id=draft_id, authorised_budget_usd=5.0)
+            return "OK"
+        except ValidationPolicyError as exc:
+            if "rate limit" in str(exc).lower():
+                return "RATE_LIMITED"
+            raise
+        finally:
+            cp_local.close()
+            dp_cursor.close()
+
+    cp_chk = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_submit, d1.draft_id)
+            f2 = pool.submit(_submit, d2.draft_id)
+            outcomes = sorted([f1.result(), f2.result()])
+
+        assert outcomes == ["OK", "RATE_LIMITED"]
+        cp_chk = sqlite_cp.connect_cp(cp_path)
+        assert len(sqlite_cp.list_manifests(cp_chk, contract.transformation_id)) == 1
+        assert_invariants(cp_chk, dp_shared, contract)
+    finally:
+        if cp_chk is not None:
+            cp_chk.close()
+        dp_shared.close()

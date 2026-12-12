@@ -8,8 +8,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from semanticops.domain.models import (
+    AcceptanceEvaluationIntent,
     AcceptanceEvidence,
     AcceptanceFailureDetail,
     AttemptState,
@@ -136,6 +138,27 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             predicted_sentiment TEXT,
             error_code TEXT,
             PRIMARY KEY (evidence_id, record_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS acceptance_evaluation_intents (
+            eval_intent_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            release_id TEXT NOT NULL REFERENCES manifests(release_id),
+            execution_plan_id TEXT REFERENCES execution_plans(plan_id),
+            acceptance_dataset_version TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED')),
+            reserved_budget_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
+            confirmed_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
+            uncertain_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
+            reserved_budget_usd REAL NOT NULL DEFAULT 0.0 CHECK (reserved_budget_usd >= 0.0),
+            confirmed_spend_usd REAL NOT NULL DEFAULT 0.0 CHECK (confirmed_spend_usd >= 0.0),
+            uncertain_spend_usd REAL NOT NULL DEFAULT 0.0 CHECK (uncertain_spend_usd >= 0.0),
+            cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
+            evidence_id TEXT REFERENCES acceptance_evidence(evidence_id),
+            error_message TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            finished_at TEXT
         );
 
         CREATE TABLE IF NOT EXISTS execution_plans (
@@ -504,6 +527,34 @@ def update_manifest_state(
             )
 
 
+def resubmit_manifest_state(
+    conn: sqlite3.Connection,
+    release_id: str,
+    *,
+    submitted_by: str,
+    submitted_at: datetime,
+    base_release_id: str | None,
+) -> None:
+    """Re-open an unpublished content-addressed manifest for a fresh submission plan."""
+    with transaction(conn):
+        cur = conn.execute(
+            """
+            UPDATE manifests
+            SET state = ?, submitted_by = ?, submitted_at = ?, base_release_id = ?
+            WHERE release_id = ?
+            """,
+            (
+                ManifestState.SUBMITTED.value,
+                submitted_by,
+                submitted_at.isoformat(),
+                base_release_id,
+                release_id,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise KeyError(f"Manifest not found: {release_id}")
+
+
 def count_recent_acceptance_runs(
     conn: sqlite3.Connection,
     transformation_id: str,
@@ -513,14 +564,239 @@ def count_recent_acceptance_runs(
     cutoff = (utc_now() - timedelta(hours=window_hours)).isoformat()
     row = conn.execute(
         """
-        SELECT COUNT(*) FROM acceptance_evidence
-        WHERE transformation_id = ?
-          AND acceptance_dataset_version = ?
-          AND created_at >= ?
+        SELECT (
+            SELECT COUNT(*) FROM acceptance_evaluation_intents
+            WHERE transformation_id = ?
+              AND acceptance_dataset_version = ?
+              AND created_at >= ?
+              AND (
+                  status IN ('PENDING', 'RUNNING', 'COMPLETED')
+                  OR (
+                      status = 'FAILED'
+                      AND (confirmed_spend_micros > 0 OR uncertain_spend_micros > 0)
+                  )
+              )
+        ) + (
+            SELECT COUNT(*) FROM acceptance_evidence e
+            WHERE e.transformation_id = ?
+              AND e.acceptance_dataset_version = ?
+              AND e.created_at >= ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM acceptance_evaluation_intents i
+                  WHERE i.evidence_id = e.evidence_id
+              )
+        )
         """,
-        (transformation_id, acceptance_dataset_version, cutoff),
+        (
+            transformation_id,
+            acceptance_dataset_version,
+            cutoff,
+            transformation_id,
+            acceptance_dataset_version,
+            cutoff,
+        ),
     ).fetchone()
     return int(row[0]) if row is not None else 0
+
+
+def create_acceptance_evaluation_intent(
+    conn: sqlite3.Connection, intent: AcceptanceEvaluationIntent
+) -> None:
+    res_micros = usd_to_micros_ceil(intent.reserved_budget_usd)
+    conf_micros = usd_to_micros_ceil(intent.confirmed_spend_usd)
+    unc_micros = usd_to_micros_ceil(intent.uncertain_spend_usd)
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO acceptance_evaluation_intents(
+                eval_intent_id, transformation_id, release_id, execution_plan_id,
+                acceptance_dataset_version, status,
+                reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+                reserved_budget_usd, confirmed_spend_usd, uncertain_spend_usd,
+                cost_bound_violated, evidence_id, error_message,
+                created_by, created_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                intent.eval_intent_id,
+                intent.transformation_id,
+                intent.release_id,
+                intent.execution_plan_id,
+                intent.acceptance_dataset_version,
+                intent.status,
+                res_micros,
+                conf_micros,
+                unc_micros,
+                micros_to_usd(res_micros),
+                micros_to_usd(conf_micros),
+                micros_to_usd(unc_micros),
+                1 if intent.cost_bound_violated else 0,
+                intent.evidence_id,
+                intent.error_message,
+                intent.created_by,
+                intent.created_at.isoformat(),
+                intent.finished_at.isoformat() if intent.finished_at else None,
+            ),
+        )
+
+
+def _row_to_acceptance_intent(row: tuple[Any, ...]) -> AcceptanceEvaluationIntent:
+    return AcceptanceEvaluationIntent(
+        eval_intent_id=str(row[0]),
+        transformation_id=str(row[1]),
+        release_id=str(row[2]),
+        execution_plan_id=str(row[3]) if row[3] is not None else None,
+        acceptance_dataset_version=str(row[4]),
+        status=row[5],
+        reserved_budget_usd=micros_to_usd(int(row[6])),
+        confirmed_spend_usd=micros_to_usd(int(row[7])),
+        uncertain_spend_usd=micros_to_usd(int(row[8])),
+        cost_bound_violated=bool(row[9]),
+        evidence_id=str(row[10]) if row[10] is not None else None,
+        error_message=str(row[11]) if row[11] is not None else None,
+        created_by=str(row[12]),
+        created_at=datetime.fromisoformat(str(row[13])),
+        finished_at=datetime.fromisoformat(str(row[14])) if row[14] is not None else None,
+    )
+
+
+def get_acceptance_evaluation_intent(
+    conn: sqlite3.Connection, eval_intent_id: str
+) -> AcceptanceEvaluationIntent:
+    row = conn.execute(
+        """
+        SELECT eval_intent_id, transformation_id, release_id, execution_plan_id,
+               acceptance_dataset_version, status,
+               reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+               cost_bound_violated, evidence_id, error_message,
+               created_by, created_at, finished_at
+        FROM acceptance_evaluation_intents WHERE eval_intent_id = ?
+        """,
+        (eval_intent_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"AcceptanceEvaluationIntent not found: {eval_intent_id}")
+    return _row_to_acceptance_intent(row)
+
+
+def list_acceptance_evaluation_intents(
+    conn: sqlite3.Connection, release_id: str
+) -> list[AcceptanceEvaluationIntent]:
+    rows = conn.execute(
+        """
+        SELECT eval_intent_id, transformation_id, release_id, execution_plan_id,
+               acceptance_dataset_version, status,
+               reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+               cost_bound_violated, evidence_id, error_message,
+               created_by, created_at, finished_at
+        FROM acceptance_evaluation_intents WHERE release_id = ?
+        ORDER BY created_at DESC
+        """,
+        (release_id,),
+    ).fetchall()
+    return [_row_to_acceptance_intent(r) for r in rows]
+
+
+def has_active_acceptance_intent(
+    conn: sqlite3.Connection, release_id: str, acceptance_dataset_version: str
+) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM acceptance_evaluation_intents
+        WHERE release_id = ? AND acceptance_dataset_version = ?
+          AND status IN ('PENDING', 'RUNNING')
+        LIMIT 1
+        """,
+        (release_id, acceptance_dataset_version),
+    ).fetchone()
+    return row is not None
+
+
+def has_acceptance_evidence_for_dataset(
+    conn: sqlite3.Connection, release_id: str, acceptance_dataset_version: str
+) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM acceptance_evidence
+        WHERE release_id = ? AND acceptance_dataset_version = ?
+        LIMIT 1
+        """,
+        (release_id, acceptance_dataset_version),
+    ).fetchone()
+    return row is not None
+
+
+def complete_acceptance_evaluation_intent(
+    conn: sqlite3.Connection,
+    eval_intent_id: str,
+    *,
+    evidence_id: str,
+    confirmed_spend_usd: float,
+) -> None:
+    conf_micros = usd_to_micros_ceil(confirmed_spend_usd)
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE acceptance_evaluation_intents
+            SET status = 'COMPLETED',
+                reserved_budget_micros = 0,
+                reserved_budget_usd = 0.0,
+                confirmed_spend_micros = ?,
+                confirmed_spend_usd = ?,
+                uncertain_spend_micros = 0,
+                uncertain_spend_usd = 0.0,
+                evidence_id = ?,
+                finished_at = ?
+            WHERE eval_intent_id = ?
+            """,
+            (
+                conf_micros,
+                micros_to_usd(conf_micros),
+                evidence_id,
+                utc_now().isoformat(),
+                eval_intent_id,
+            ),
+        )
+
+
+def fail_acceptance_evaluation_intent(
+    conn: sqlite3.Connection,
+    eval_intent_id: str,
+    *,
+    confirmed_spend_usd: float,
+    uncertain_spend_usd: float,
+    error_message: str,
+    cost_bound_violated: bool = False,
+) -> None:
+    conf_micros = usd_to_micros_ceil(confirmed_spend_usd)
+    unc_micros = usd_to_micros_ceil(uncertain_spend_usd)
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE acceptance_evaluation_intents
+            SET status = 'FAILED',
+                reserved_budget_micros = 0,
+                reserved_budget_usd = 0.0,
+                confirmed_spend_micros = ?,
+                confirmed_spend_usd = ?,
+                uncertain_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                cost_bound_violated = ?,
+                error_message = ?,
+                finished_at = ?
+            WHERE eval_intent_id = ?
+            """,
+            (
+                conf_micros,
+                micros_to_usd(conf_micros),
+                unc_micros,
+                micros_to_usd(unc_micros),
+                1 if cost_bound_violated else 0,
+                error_message,
+                utc_now().isoformat(),
+                eval_intent_id,
+            ),
+        )
 
 
 def save_acceptance_evidence(

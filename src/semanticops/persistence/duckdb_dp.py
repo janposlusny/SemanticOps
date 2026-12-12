@@ -1012,6 +1012,15 @@ def lookup_publication_by_id(
     return _row_to_pub(row) if row is not None else None
 
 
+def is_release_published(conn: duckdb.DuckDBPyConnection, release_id: str) -> bool:
+    """Return True if release_id has ever been recorded in publication_history."""
+    row = conn.execute(
+        "SELECT 1 FROM publication_history WHERE release_id = ? LIMIT 1",
+        [release_id],
+    ).fetchone()
+    return row is not None
+
+
 def list_publications(
     conn: duckdb.DuckDBPyConnection, transformation_id: str
 ) -> list[PublicationRecord]:

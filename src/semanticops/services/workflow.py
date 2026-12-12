@@ -20,6 +20,7 @@ from semanticops.domain.hashing import (
     estimate_worst_case_record_cost_usd,
 )
 from semanticops.domain.models import (
+    AcceptanceEvaluationIntent,
     AcceptanceEvidence,
     AcceptanceFailureDetail,
     ActorContext,
@@ -48,7 +49,7 @@ from semanticops.domain.models import (
     ValidationPolicyError,
     utc_now,
 )
-from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil, usd_to_micros_floor
 from semanticops.inference.fake import (
     InferenceResult,
     UnsupportedConfigurationError,
@@ -287,6 +288,37 @@ class SemanticOpsService:
         )
         return updated
 
+    def _reserve_eval_cost_micros(
+        self,
+        *,
+        dataset_rows: list[EvalDatasetRow],
+        prompt_text: str,
+        inference_config: InferenceConfig,
+        contract: TransformationContract,
+    ) -> tuple[list[int], int]:
+        _validate_config_against_spec(inference_config, contract)
+        item_reserves = [
+            usd_to_micros_ceil(
+                estimate_worst_case_record_cost_usd(
+                    {"language": row.language, "text": row.text},
+                    prompt_text,
+                    inference_config,
+                    contract.cost_limits.max_cost_per_token_usd,
+                    per_request_overhead_tokens=contract.cost_limits.per_request_overhead_tokens,
+                    bound_safety_multiplier=contract.cost_limits.bound_safety_multiplier,
+                )
+            )
+            for row in dataset_rows
+        ]
+        total_reserve = sum(item_reserves)
+        max_eval_micros = usd_to_micros_floor(contract.cost_limits.max_eval_cost)
+        if total_reserve > max_eval_micros:
+            raise ValidationPolicyError(
+                f"Estimated acceptance reserve ${micros_to_usd(total_reserve):.4f} exceeds "
+                f"contract limit ${contract.cost_limits.max_eval_cost:.4f}"
+            )
+        return item_reserves, total_reserve
+
     def _run_dataset_inference(
         self,
         *,
@@ -294,15 +326,21 @@ class SemanticOpsService:
         prompt_text: str,
         inference_config: InferenceConfig,
         spec: TransformationContract | TransformationManifest,
+        classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
     ) -> list[EvalPrediction]:
         _validate_config_against_spec(inference_config, spec)
+        infer = classify_fn or (
+            lambda text, language, prompt_text, config: classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+        )
         predictions: list[EvalPrediction] = []
         for row in dataset_rows:
-            res = classify_text(
-                text=row.text,
-                language=row.language,
-                prompt_text=prompt_text,
-                config=inference_config,
+            res = infer(
+                row.text,
+                row.language,
+                prompt_text,
+                inference_config,
             )
             predictions.append(
                 EvalPrediction(
@@ -401,6 +439,175 @@ class SemanticOpsService:
         )
         return run
 
+    def _execute_acceptance_evaluation(
+        self,
+        *,
+        manifest: TransformationManifest,
+        contract: TransformationContract,
+        eval_intent: AcceptanceEvaluationIntent,
+        acc_rows: list[EvalDatasetRow],
+        item_reserves_micros: list[int],
+        eval_reserve_micros: int,
+        audit_actor: ActorContext,
+        audit_event_type: str,
+        audit_details_base: dict[str, Any],
+        classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
+    ) -> AcceptanceEvidence:
+        """Run acceptance inference outside DB txns, then persist evidence in Transaction 2."""
+        assert not self.cp_conn.in_transaction, "Inference must run outside control-plane tx"
+        infer = classify_fn or (
+            lambda text, language, prompt_text, config: classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+        )
+        predictions: list[EvalPrediction] = []
+        confirmed_micros = 0
+        in_flight_idx: int | None = None
+        max_eval_micros = usd_to_micros_floor(contract.cost_limits.max_eval_cost)
+
+        try:
+            baseline_metrics: EvaluationMetrics | None = None
+            baseline_dist: dict[str, float] | None = None
+            if manifest.base_release_id:
+                prev_ev = sqlite_cp.get_latest_acceptance_evidence(
+                    self.cp_conn, manifest.base_release_id
+                )
+                if prev_ev is not None:
+                    baseline_metrics = prev_ev.metrics
+                    baseline_dist = prev_ev.metrics.distribution
+
+            for idx, row in enumerate(acc_rows):
+                assert not self.cp_conn.in_transaction
+                in_flight_idx = idx
+                res = infer(
+                    row.text,
+                    row.language,
+                    manifest.prompt_text,
+                    manifest.inference_config,
+                )
+                in_flight_idx = None
+                confirmed_micros += usd_to_micros_ceil(res.cost_usd)
+                predictions.append(
+                    EvalPrediction(
+                        record_id=row.record_id,
+                        expected_sentiment=row.expected_sentiment,
+                        slice_name=row.slice_name,
+                        output=res.output,
+                        error_code=res.error_code,
+                        tokens=res.prompt_tokens + res.completion_tokens,
+                        cost_usd=res.cost_usd,
+                        latency_ms=res.latency_ms,
+                    )
+                )
+        except Exception as exc:
+            uncertain_micros = (
+                item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
+            )
+            sqlite_cp.fail_acceptance_evaluation_intent(
+                self.cp_conn,
+                eval_intent.eval_intent_id,
+                confirmed_spend_usd=micros_to_usd(confirmed_micros),
+                uncertain_spend_usd=micros_to_usd(uncertain_micros),
+                error_message=str(exc),
+                cost_bound_violated=False,
+            )
+            raise
+
+        if confirmed_micros > eval_reserve_micros or confirmed_micros > max_eval_micros:
+            bound_limit = micros_to_usd(min(eval_reserve_micros, max_eval_micros))
+            msg = (
+                f"Acceptance inference spend ${micros_to_usd(confirmed_micros):.6f} exceeded "
+                f"reserved/allowed bound ${bound_limit:.6f}"
+            )
+            sqlite_cp.fail_acceptance_evaluation_intent(
+                self.cp_conn,
+                eval_intent.eval_intent_id,
+                confirmed_spend_usd=micros_to_usd(confirmed_micros),
+                uncertain_spend_usd=0.0,
+                error_message=msg,
+                cost_bound_violated=True,
+            )
+            self._audit(
+                transformation_id=manifest.transformation_id,
+                event_type="ACCEPTANCE_COST_BOUND_VIOLATED",
+                actor=audit_actor,
+                object_id=manifest.release_id,
+                details={
+                    "eval_intent_id": eval_intent.eval_intent_id,
+                    "confirmed_spend_usd": micros_to_usd(confirmed_micros),
+                },
+            )
+            raise CostBoundViolationError(msg)
+
+        metrics, details = compute_evaluation_metrics(
+            predictions, baseline_distribution=baseline_dist
+        )
+        gate_outcomes, gate_passed = evaluate_gates(
+            metrics, contract, baseline_metrics=baseline_metrics
+        )
+
+        mlflow_run_id: str | None = None
+        if self.mlflow_dir is not None:
+            mlflow_run_id = mlflow_local.log_evaluation_to_mlflow(
+                tracking_dir=self.mlflow_dir,
+                experiment_name=f"semanticops-{manifest.transformation_id}",
+                run_name=f"acceptance-{manifest.release_id}",
+                params={
+                    "dataset_kind": "acceptance",
+                    "dataset_version": eval_intent.acceptance_dataset_version,
+                    "release_id": manifest.release_id,
+                },
+                metrics=metrics,
+                tags={"semanticops.gate_passed": str(gate_passed)},
+            )
+
+        evidence = AcceptanceEvidence(
+            evidence_id=f"ev_{uuid.uuid4().hex[:12]}",
+            transformation_id=manifest.transformation_id,
+            release_id=manifest.release_id,
+            acceptance_dataset_version=eval_intent.acceptance_dataset_version,
+            metrics=metrics,
+            gate_outcomes=gate_outcomes,
+            gate_passed=gate_passed,
+            mlflow_run_id=mlflow_run_id,
+            created_at=utc_now(),
+        )
+
+        # Transaction 2: atomically persist evidence, complete intent, and record audit event.
+        try:
+            with sqlite_cp.transaction(self.cp_conn, immediate=True):
+                sqlite_cp.save_acceptance_evidence(self.cp_conn, evidence, details)
+                sqlite_cp.complete_acceptance_evaluation_intent(
+                    self.cp_conn,
+                    eval_intent.eval_intent_id,
+                    evidence_id=evidence.evidence_id,
+                    confirmed_spend_usd=micros_to_usd(confirmed_micros),
+                )
+                self._audit(
+                    transformation_id=manifest.transformation_id,
+                    event_type=audit_event_type,
+                    actor=audit_actor,
+                    object_id=manifest.release_id,
+                    details={
+                        **audit_details_base,
+                        "eval_intent_id": eval_intent.eval_intent_id,
+                        "evidence_id": evidence.evidence_id,
+                        "gate_passed": evidence.gate_passed,
+                    },
+                )
+        except Exception as exc:
+            sqlite_cp.fail_acceptance_evaluation_intent(
+                self.cp_conn,
+                eval_intent.eval_intent_id,
+                confirmed_spend_usd=micros_to_usd(confirmed_micros),
+                uncertain_spend_usd=0.0,
+                error_message=str(exc),
+                cost_bound_violated=False,
+            )
+            raise
+
+        return evidence
+
     def submit_manifest_and_plan(
         self,
         actor: ActorContext,
@@ -409,8 +616,9 @@ class SemanticOpsService:
         authorised_budget_usd: float,
         acceptance_dataset_version: str = "acc_v1",
         snapshot_policy: str = "latest_at_attempt_start_retained_7d",
+        classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
     ) -> tuple[TransformationManifest, AcceptanceEvidence, ExecutionPlan]:
-        """Check acceptance limits, freeze manifest + plan, and record acceptance evidence."""
+        """Two-transaction submission: reserve/freeze in Tx1, infer outside, persist in Tx2."""
         _require_role(actor, {Role.STAKEHOLDER, Role.OPERATOR}, "submit_manifest_and_plan")
         draft = sqlite_cp.get_draft(self.cp_conn, draft_id)
         contract = sqlite_cp.get_latest_contract(self.cp_conn, draft.transformation_id)
@@ -430,99 +638,184 @@ class SemanticOpsService:
             pre_processing_version=contract.pre_processing_version,
             post_processing_version=contract.post_processing_version,
         )
-        try:
-            existing = sqlite_cp.get_manifest(self.cp_conn, release_id)
-        except KeyError:
-            existing = None
-        if existing is not None:
-            raise StateTransitionError(
-                f"Manifest {release_id} already exists in state {existing.state.value}"
-            )
 
-        # Check acceptance rate limit BEFORE inserting manifest or plan (no orphaned manifests).
-        recent_runs = sqlite_cp.count_recent_acceptance_runs(
-            self.cp_conn,
-            contract.transformation_id,
-            acceptance_dataset_version,
-            contract.acceptance_rate_limit.window_hours,
+        acc_rows = load_eval_dataset(self.datasets_dir / "acceptance.jsonl")
+        item_reserves_micros, eval_reserve_micros = self._reserve_eval_cost_micros(
+            dataset_rows=acc_rows,
+            prompt_text=draft.prompt_text,
+            inference_config=draft.inference_config,
+            contract=contract,
         )
-        if recent_runs >= contract.acceptance_rate_limit.max_runs:
-            raise ValidationPolicyError(
-                f"Acceptance rate limit reached ({recent_runs}/"
-                f"{contract.acceptance_rate_limit.max_runs} runs in "
-                f"{contract.acceptance_rate_limit.window_hours}h)"
-            )
 
+        # Read data-plane publication state outside SQLite write transaction.
         current_pub = duckdb_dp.get_current_publication(self.dp_conn, draft.transformation_id)
+        is_published = duckdb_dp.is_release_published(self.dp_conn, release_id)
         base_release_id = current_pub.release_id if current_pub else None
         expected_gen = current_pub.generation if current_pub else 0
 
-        manifest = TransformationManifest(
-            release_id=release_id,
-            transformation_id=contract.transformation_id,
-            contract_version=contract.contract_version,
-            prompt_version=f"pv_{release_id[:8]}",
-            prompt_text=draft.prompt_text,
-            model_endpoint=draft.inference_config.model_endpoint,
-            model_revision=draft.inference_config.model_revision,
-            inference_config=draft.inference_config,
-            pre_processing_version=contract.pre_processing_version,
-            post_processing_version=contract.post_processing_version,
-            source_table=contract.source_table,
-            source_record_id=contract.source_record_id,
-            input_fields=contract.input_fields,
-            deletion_semantics=contract.deletion_semantics,
-            allowed_models=contract.allowed_models,
-            inference_param_ranges=contract.inference_param_ranges,
-            coverage_tolerance=contract.coverage_tolerance,
-            non_published_retention_days=contract.non_published_retention_days,
-            rollback_policy=contract.rollback_policy,
-            max_result_retries=contract.max_result_retries,
-            max_cost_per_token_usd=contract.cost_limits.max_cost_per_token_usd,
-            per_request_overhead_tokens=contract.cost_limits.per_request_overhead_tokens,
-            bound_safety_multiplier=contract.cost_limits.bound_safety_multiplier,
-            bound_guarantee=contract.cost_limits.bound_guarantee,
-            production_execution_policy=contract.production_execution_policy,
-            base_release_id=base_release_id,
-            submitted_by=actor.user_id,
-            submitted_at=utc_now(),
-            state=ManifestState.SUBMITTED,
-        )
-        sqlite_cp.insert_manifest(self.cp_conn, manifest)
+        # Transaction 1: validate submission state & rate limit, freeze/resubmit, create intent.
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            try:
+                existing = sqlite_cp.get_manifest(self.cp_conn, release_id)
+            except KeyError:
+                existing = None
 
-        plan = ExecutionPlan(
-            plan_id=f"plan_{uuid.uuid4().hex[:12]}",
-            transformation_id=contract.transformation_id,
-            release_id=manifest.release_id,
-            scope="full_history",
-            snapshot_policy=snapshot_policy,
-            authorised_budget_usd=authorised_budget_usd,
-            coverage_tolerance=contract.coverage_tolerance,
-            expected_publication_generation=expected_gen,
-            created_by=actor.user_id,
-            created_at=utc_now(),
-        )
-        sqlite_cp.save_execution_plan(self.cp_conn, plan)
+            now = utc_now()
+            is_recovery_or_new = False
+            if existing is None:
+                is_recovery_or_new = True
+                manifest_candidate: TransformationManifest | None = TransformationManifest(
+                    release_id=release_id,
+                    transformation_id=contract.transformation_id,
+                    contract_version=contract.contract_version,
+                    prompt_version=f"pv_{release_id[:8]}",
+                    prompt_text=draft.prompt_text,
+                    model_endpoint=draft.inference_config.model_endpoint,
+                    model_revision=draft.inference_config.model_revision,
+                    inference_config=draft.inference_config,
+                    pre_processing_version=contract.pre_processing_version,
+                    post_processing_version=contract.post_processing_version,
+                    source_table=contract.source_table,
+                    source_record_id=contract.source_record_id,
+                    input_fields=contract.input_fields,
+                    deletion_semantics=contract.deletion_semantics,
+                    allowed_models=contract.allowed_models,
+                    inference_param_ranges=contract.inference_param_ranges,
+                    coverage_tolerance=contract.coverage_tolerance,
+                    non_published_retention_days=contract.non_published_retention_days,
+                    rollback_policy=contract.rollback_policy,
+                    max_result_retries=contract.max_result_retries,
+                    max_cost_per_token_usd=contract.cost_limits.max_cost_per_token_usd,
+                    per_request_overhead_tokens=contract.cost_limits.per_request_overhead_tokens,
+                    bound_safety_multiplier=contract.cost_limits.bound_safety_multiplier,
+                    bound_guarantee=contract.cost_limits.bound_guarantee,
+                    production_execution_policy=contract.production_execution_policy,
+                    base_release_id=base_release_id,
+                    submitted_by=actor.user_id,
+                    submitted_at=now,
+                    state=ManifestState.SUBMITTED,
+                )
+            else:
+                latest_plan = sqlite_cp.get_plan_for_release(self.cp_conn, release_id)
+                same_gen_submitted = (
+                    existing.state == ManifestState.SUBMITTED
+                    and latest_plan is not None
+                    and latest_plan.expected_publication_generation == expected_gen
+                )
+                if same_gen_submitted:
+                    assert latest_plan is not None
+                    has_ev = sqlite_cp.has_acceptance_evidence_for_dataset(
+                        self.cp_conn, release_id, acceptance_dataset_version
+                    )
+                    has_active = sqlite_cp.has_active_acceptance_intent(
+                        self.cp_conn, release_id, acceptance_dataset_version
+                    )
+                    if has_ev or has_active:
+                        raise StateTransitionError(
+                            f"Manifest {release_id} already exists in state {existing.state.value}"
+                        )
+                    manifest_candidate = None
+                elif not is_published and (
+                    latest_plan is None
+                    or latest_plan.expected_publication_generation != expected_gen
+                    or existing.state
+                    in (
+                        ManifestState.REJECTED,
+                        ManifestState.WITHDRAWN,
+                        ManifestState.SUPERSEDED,
+                    )
+                ):
+                    manifest_candidate = None
+                else:
+                    raise StateTransitionError(
+                        f"Manifest {release_id} already exists in state {existing.state.value}"
+                    )
 
-        evidence = self.run_acceptance_evaluation(
-            ActorContext(
-                user_id="sp_execution",
-                email="exec-sp@company.example",
-                roles=frozenset({Role.EXECUTION}),
-            ),
-            release_id=manifest.release_id,
-            acceptance_dataset_version=acceptance_dataset_version,
-        )
-        self._audit(
-            transformation_id=contract.transformation_id,
-            event_type="MANIFEST_SUBMITTED",
-            actor=actor,
-            object_id=manifest.release_id,
-            details={
-                "plan_id": plan.plan_id,
-                "evidence_id": evidence.evidence_id,
-                "gate_passed": evidence.gate_passed,
-            },
+            recent_runs = sqlite_cp.count_recent_acceptance_runs(
+                self.cp_conn,
+                contract.transformation_id,
+                acceptance_dataset_version,
+                contract.acceptance_rate_limit.window_hours,
+            )
+            if recent_runs >= contract.acceptance_rate_limit.max_runs:
+                raise ValidationPolicyError(
+                    f"Acceptance rate limit reached ({recent_runs}/"
+                    f"{contract.acceptance_rate_limit.max_runs} runs in "
+                    f"{contract.acceptance_rate_limit.window_hours}h)"
+                )
+
+            if is_recovery_or_new:
+                assert manifest_candidate is not None
+                manifest = manifest_candidate
+                sqlite_cp.insert_manifest(self.cp_conn, manifest)
+                plan = ExecutionPlan(
+                    plan_id=f"plan_{uuid.uuid4().hex[:12]}",
+                    transformation_id=contract.transformation_id,
+                    release_id=manifest.release_id,
+                    scope="full_history",
+                    snapshot_policy=snapshot_policy,
+                    authorised_budget_usd=authorised_budget_usd,
+                    coverage_tolerance=contract.coverage_tolerance,
+                    expected_publication_generation=expected_gen,
+                    created_by=actor.user_id,
+                    created_at=now,
+                )
+                sqlite_cp.save_execution_plan(self.cp_conn, plan)
+            elif existing is not None and (
+                existing.state == ManifestState.SUBMITTED
+                and latest_plan is not None
+                and latest_plan.expected_publication_generation == expected_gen
+            ):
+                # Recover previous failed submission without orphaned manifest or plan.
+                manifest = existing
+                plan = latest_plan
+            else:
+                sqlite_cp.resubmit_manifest_state(
+                    self.cp_conn,
+                    release_id,
+                    submitted_by=actor.user_id,
+                    submitted_at=now,
+                    base_release_id=base_release_id,
+                )
+                manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
+                plan = ExecutionPlan(
+                    plan_id=f"plan_{uuid.uuid4().hex[:12]}",
+                    transformation_id=contract.transformation_id,
+                    release_id=manifest.release_id,
+                    scope="full_history",
+                    snapshot_policy=snapshot_policy,
+                    authorised_budget_usd=authorised_budget_usd,
+                    coverage_tolerance=contract.coverage_tolerance,
+                    expected_publication_generation=expected_gen,
+                    created_by=actor.user_id,
+                    created_at=now,
+                )
+                sqlite_cp.save_execution_plan(self.cp_conn, plan)
+
+            eval_intent = AcceptanceEvaluationIntent(
+                eval_intent_id=f"evint_{uuid.uuid4().hex[:12]}",
+                transformation_id=contract.transformation_id,
+                release_id=manifest.release_id,
+                execution_plan_id=plan.plan_id,
+                acceptance_dataset_version=acceptance_dataset_version,
+                status="RUNNING",
+                reserved_budget_usd=micros_to_usd(eval_reserve_micros),
+                created_by=actor.user_id,
+                created_at=now,
+            )
+            sqlite_cp.create_acceptance_evaluation_intent(self.cp_conn, eval_intent)
+
+        evidence = self._execute_acceptance_evaluation(
+            manifest=manifest,
+            contract=contract,
+            eval_intent=eval_intent,
+            acc_rows=acc_rows,
+            item_reserves_micros=item_reserves_micros,
+            eval_reserve_micros=eval_reserve_micros,
+            audit_actor=actor,
+            audit_event_type="MANIFEST_SUBMITTED",
+            audit_details_base={"plan_id": plan.plan_id},
+            classify_fn=classify_fn,
         )
         return manifest, evidence, plan
 
@@ -532,77 +825,58 @@ class SemanticOpsService:
         *,
         release_id: str,
         acceptance_dataset_version: str = "acc_v1",
+        classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
     ) -> AcceptanceEvidence:
         _require_role(actor, {Role.EXECUTION, Role.GOVERNANCE}, "run_acceptance_evaluation")
         manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
         contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest.transformation_id)
-
-        recent_runs = sqlite_cp.count_recent_acceptance_runs(
-            self.cp_conn,
-            manifest.transformation_id,
-            acceptance_dataset_version,
-            contract.acceptance_rate_limit.window_hours,
-        )
-        if recent_runs >= contract.acceptance_rate_limit.max_runs:
-            raise ValidationPolicyError(
-                f"Acceptance rate limit reached ({recent_runs}/"
-                f"{contract.acceptance_rate_limit.max_runs} runs in "
-                f"{contract.acceptance_rate_limit.window_hours}h)"
-            )
-
         acc_rows = load_eval_dataset(self.datasets_dir / "acceptance.jsonl")
-        predictions = self._run_dataset_inference(
+        item_reserves_micros, eval_reserve_micros = self._reserve_eval_cost_micros(
             dataset_rows=acc_rows,
             prompt_text=manifest.prompt_text,
             inference_config=manifest.inference_config,
-            spec=manifest,
+            contract=contract,
         )
 
-        baseline_metrics: EvaluationMetrics | None = None
-        baseline_dist: dict[str, float] | None = None
-        if manifest.base_release_id:
-            prev_ev = sqlite_cp.get_latest_acceptance_evidence(
-                self.cp_conn, manifest.base_release_id
+        # Transaction 1: reserve rate-limit slot + evaluation intent.
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            recent_runs = sqlite_cp.count_recent_acceptance_runs(
+                self.cp_conn,
+                manifest.transformation_id,
+                acceptance_dataset_version,
+                contract.acceptance_rate_limit.window_hours,
             )
-            if prev_ev is not None:
-                baseline_metrics = prev_ev.metrics
-                baseline_dist = prev_ev.metrics.distribution
-
-        metrics, details = compute_evaluation_metrics(
-            predictions, baseline_distribution=baseline_dist
-        )
-        gate_outcomes, gate_passed = evaluate_gates(
-            metrics, contract, baseline_metrics=baseline_metrics
-        )
-
-        mlflow_run_id: str | None = None
-        if self.mlflow_dir is not None:
-            mlflow_run_id = mlflow_local.log_evaluation_to_mlflow(
-                tracking_dir=self.mlflow_dir,
-                experiment_name=f"semanticops-{manifest.transformation_id}",
-                run_name=f"acceptance-{manifest.release_id}",
-                params={
-                    "dataset_kind": "acceptance",
-                    "dataset_version": acceptance_dataset_version,
-                    "release_id": manifest.release_id,
-                },
-                metrics=metrics,
-                tags={"semanticops.gate_passed": str(gate_passed)},
+            if recent_runs >= contract.acceptance_rate_limit.max_runs:
+                raise ValidationPolicyError(
+                    f"Acceptance rate limit reached ({recent_runs}/"
+                    f"{contract.acceptance_rate_limit.max_runs} runs in "
+                    f"{contract.acceptance_rate_limit.window_hours}h)"
+                )
+            eval_intent = AcceptanceEvaluationIntent(
+                eval_intent_id=f"evint_{uuid.uuid4().hex[:12]}",
+                transformation_id=manifest.transformation_id,
+                release_id=manifest.release_id,
+                execution_plan_id=None,
+                acceptance_dataset_version=acceptance_dataset_version,
+                status="RUNNING",
+                reserved_budget_usd=micros_to_usd(eval_reserve_micros),
+                created_by=actor.user_id,
+                created_at=utc_now(),
             )
+            sqlite_cp.create_acceptance_evaluation_intent(self.cp_conn, eval_intent)
 
-        evidence = AcceptanceEvidence(
-            evidence_id=f"ev_{uuid.uuid4().hex[:12]}",
-            transformation_id=manifest.transformation_id,
-            release_id=manifest.release_id,
-            acceptance_dataset_version=acceptance_dataset_version,
-            metrics=metrics,
-            gate_outcomes=gate_outcomes,
-            gate_passed=gate_passed,
-            mlflow_run_id=mlflow_run_id,
-            created_at=utc_now(),
+        return self._execute_acceptance_evaluation(
+            manifest=manifest,
+            contract=contract,
+            eval_intent=eval_intent,
+            acc_rows=acc_rows,
+            item_reserves_micros=item_reserves_micros,
+            eval_reserve_micros=eval_reserve_micros,
+            audit_actor=actor,
+            audit_event_type="ACCEPTANCE_EVALUATED",
+            audit_details_base={"acceptance_dataset_version": acceptance_dataset_version},
+            classify_fn=classify_fn,
         )
-        sqlite_cp.save_acceptance_evidence(self.cp_conn, evidence, details)
-        return evidence
 
     def get_acceptance_evidence_summary(
         self, actor: ActorContext, release_id: str

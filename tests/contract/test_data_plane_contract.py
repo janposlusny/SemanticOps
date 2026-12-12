@@ -11,7 +11,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from semanticops.domain.models import (
@@ -24,7 +24,7 @@ from semanticops.domain.models import (
     TransformationContract,
     utc_now,
 )
-from semanticops.domain.money import usd_to_micros_ceil, usd_to_micros_floor
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil, usd_to_micros_floor
 from semanticops.persistence import duckdb_dp
 from semanticops.persistence.duckdb_dp import PublicationConflictError
 
@@ -75,10 +75,15 @@ def test_dp_contract_first_valid_write_wins_and_single_row_failures(
         assert dp.execute("SELECT retry_count FROM result_failures").fetchall() == [(len(labels),)]
 
 
-@given(usd=st.decimals(min_value=0, max_value=1000, places=9))
-def test_money_rounding(usd: Decimal) -> None:
+@given(usd=st.one_of(st.decimals(0, 1000, places=9), st.floats(0, 1000)))
+@example(usd=0.1 + 0.2)
+@example(usd=Decimal("0.1") + Decimal("0.2"))
+def test_money_rounding(usd: Decimal | float) -> None:
     floor, ceil = usd_to_micros_floor(usd), usd_to_micros_ceil(usd)
-    assert floor <= usd * 1_000_000 <= ceil <= floor + 1
+    micros = Decimal(str(usd)) * 1_000_000
+    assert floor <= micros < floor + 1
+    assert ceil - 1 < micros <= ceil
+    assert micros_to_usd(ceil) == ceil / 1_000_000
 
 
 @settings(max_examples=15, deadline=None)

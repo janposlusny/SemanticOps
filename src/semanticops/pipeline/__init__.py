@@ -16,6 +16,7 @@ from semanticops.domain.hashing import (
     estimate_worst_case_record_cost_usd,
 )
 from semanticops.domain.models import (
+    CostBoundViolationError,
     DeletionSemantics,
     ExecutionPlan,
     FieldSpec,
@@ -25,6 +26,7 @@ from semanticops.domain.models import (
     TransformationManifest,
     utc_now,
 )
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
 from semanticops.inference.fake import InferenceResult
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.persistence.duckdb_dp import SourceRow, WriteSummary
@@ -46,6 +48,9 @@ class ResolvedRelease(BaseModel):
     deletion_semantics: DeletionSemantics
     max_result_retries: int
     max_cost_per_token_usd: float = 0.00001
+    per_request_overhead_tokens: int = 16
+    bound_safety_multiplier: float = 1.0
+    bound_guarantee: str = "estimated_conservative"
     production_execution_policy: ProductionExecutionPolicy
 
 
@@ -117,6 +122,9 @@ def _manifest_to_resolved(
         deletion_semantics=manifest.deletion_semantics,
         max_result_retries=manifest.max_result_retries,
         max_cost_per_token_usd=manifest.max_cost_per_token_usd,
+        per_request_overhead_tokens=manifest.per_request_overhead_tokens,
+        bound_safety_multiplier=manifest.bound_safety_multiplier,
+        bound_guarantee=manifest.bound_guarantee,
         production_execution_policy=manifest.production_execution_policy,
     )
 
@@ -224,10 +232,20 @@ def estimate_record_cost_usd(
     prompt_text: str,
     inference_config: InferenceConfig | None = None,
     max_cost_per_token_usd: float = 0.00001,
+    *,
+    per_request_overhead_tokens: int = 16,
+    bound_safety_multiplier: float = 1.0,
 ) -> float:
-    """Worst-case per-record cost estimate bounded by UTF-8 bytes + max_tokens."""
+    """Conservative per-record cost estimate in ceiling micro-USD."""
     cfg = inference_config or InferenceConfig(model_endpoint="local-rule-classifier-v1")
-    return estimate_worst_case_record_cost_usd(payload, prompt_text, cfg, max_cost_per_token_usd)
+    return estimate_worst_case_record_cost_usd(
+        payload,
+        prompt_text,
+        cfg,
+        max_cost_per_token_usd,
+        per_request_overhead_tokens=per_request_overhead_tokens,
+        bound_safety_multiplier=bound_safety_multiplier,
+    )
 
 
 def write_results(
@@ -261,8 +279,18 @@ def run_production_batch(
 ) -> ProductionBatchResult:
     """Library-owned chunked production convergence with atomic worst-case cap enforcement."""
     release = resolve_published_release(dp_conn, transformation_id)
-    pending = pending_records_from_view(dp_conn, release)
     day = spend_date or utc_now().strftime("%Y-%m-%d")
+    if duckdb_dp.has_production_cost_bound_violation(
+        dp_conn,
+        transformation_id=release.transformation_id,
+        spend_date=day,
+        release_id=release.release_id,
+    ):
+        raise CostBoundViolationError(
+            f"Cost-bound violation recorded for {release.transformation_id} "
+            f"release {release.release_id} on {day}; further inference blocked"
+        )
+    pending = pending_records_from_view(dp_conn, release)
     run_id = f"prod_{uuid.uuid4().hex[:12]}"
     duckdb_dp.create_production_run(
         dp_conn,
@@ -277,7 +305,7 @@ def run_production_batch(
     valid_skipped = 0
     skipped_erased = 0
     failures_recorded = 0
-    total_spend = 0.0
+    total_spend_micros = 0
     stopped_by_cap = False
     status = "SUCCEEDED"
 
@@ -286,18 +314,21 @@ def run_production_batch(
         chunk_num = 0
         while idx < len(pending):
             chunk = pending[idx : idx + chunk_size]
-            chunk_reserve = round(
-                sum(
+            item_reserves_micros = [
+                usd_to_micros_ceil(
                     estimate_worst_case_record_cost_usd(
                         p.payload,
                         release.prompt_text,
                         release.inference_config,
                         release.max_cost_per_token_usd,
+                        per_request_overhead_tokens=release.per_request_overhead_tokens,
+                        bound_safety_multiplier=release.bound_safety_multiplier,
                     )
-                    for p in chunk
-                ),
-                6,
-            )
+                )
+                for p in chunk
+            ]
+            chunk_reserve_micros = sum(item_reserves_micros)
+            chunk_reserve = micros_to_usd(chunk_reserve_micros)
             reserved = duckdb_dp.reserve_production_chunk_budget(
                 dp_conn,
                 run_id=run_id,
@@ -310,12 +341,9 @@ def run_production_batch(
             if not reserved and len(chunk) > 1:
                 # Shrink to single record so partial progress succeeds up to the exact cap.
                 chunk = pending[idx : idx + 1]
-                chunk_reserve = estimate_worst_case_record_cost_usd(
-                    chunk[0].payload,
-                    release.prompt_text,
-                    release.inference_config,
-                    release.max_cost_per_token_usd,
-                )
+                item_reserves_micros = item_reserves_micros[:1]
+                chunk_reserve_micros = item_reserves_micros[0]
+                chunk_reserve = micros_to_usd(chunk_reserve_micros)
                 reserved = duckdb_dp.reserve_production_chunk_budget(
                     dp_conn,
                     run_id=run_id,
@@ -329,31 +357,61 @@ def run_production_batch(
                 stopped_by_cap = True
                 break
 
+            settlement_key = f"prod_chunk_{chunk_num}"
             outcomes: list[InferenceOutcome] = []
-            actual_chunk_spend = 0.0
-            for item in chunk:
-                res = classify_fn(item.payload, release)
-                actual_chunk_spend += res.cost_usd
-                outcomes.append(
-                    InferenceOutcome(
-                        input_record_id=item.record_id,
-                        input_revision=item.input_revision,
-                        output=res.output,
-                        error_code=res.error_code,
-                        cost_usd=res.cost_usd,
-                        tokens=res.prompt_tokens + res.completion_tokens,
+            confirmed_chunk_micros = 0
+            in_flight_idx: int | None = None
+            chunk_settled = False
+            try:
+                for item_i, item in enumerate(chunk):
+                    in_flight_idx = item_i
+                    res = classify_fn(item.payload, release)
+                    in_flight_idx = None
+                    confirmed_chunk_micros += usd_to_micros_ceil(res.cost_usd)
+                    outcomes.append(
+                        InferenceOutcome(
+                            input_record_id=item.record_id,
+                            input_revision=item.input_revision,
+                            output=res.output,
+                            error_code=res.error_code,
+                            cost_usd=res.cost_usd,
+                            tokens=res.prompt_tokens + res.completion_tokens,
+                        )
                     )
-                )
 
-            summary = write_results(dp_conn, outcomes, release=release, execution_attempt_id=run_id)
-            actual_chunk_spend = round(actual_chunk_spend, 6)
-            duckdb_dp.settle_production_chunk_budget(
-                dp_conn,
-                run_id=run_id,
-                released_reserve_usd=chunk_reserve,
-                actual_chunk_spend_usd=actual_chunk_spend,
-            )
-            total_spend = round(total_spend + actual_chunk_spend, 6)
+                summary = write_results(
+                    dp_conn, outcomes, release=release, execution_attempt_id=run_id
+                )
+                duckdb_dp.settle_production_chunk_budget(
+                    dp_conn,
+                    run_id=run_id,
+                    released_reserve_usd=chunk_reserve,
+                    actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
+                    uncertain_spend_usd=0.0,
+                    settlement_key=settlement_key,
+                )
+                chunk_settled = True
+            except CostBoundViolationError:
+                raise
+            except Exception:
+                if not chunk_settled:
+                    uncertain_micros = (
+                        item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
+                    )
+                    try:
+                        duckdb_dp.settle_production_chunk_budget(
+                            dp_conn,
+                            run_id=run_id,
+                            released_reserve_usd=chunk_reserve,
+                            actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
+                            uncertain_spend_usd=micros_to_usd(uncertain_micros),
+                            settlement_key=settlement_key,
+                        )
+                    except CostBoundViolationError:
+                        pass
+                raise
+
+            total_spend_micros += confirmed_chunk_micros
             valid_inserted += summary.valid_inserted
             valid_skipped += summary.valid_skipped_existing
             skipped_erased += summary.skipped_erased
@@ -376,7 +434,7 @@ def run_production_batch(
         valid_skipped_existing=valid_skipped,
         skipped_erased=skipped_erased,
         failures_recorded=failures_recorded,
-        recorded_spend_usd=total_spend,
+        recorded_spend_usd=micros_to_usd(total_spend_micros),
         stopped_by_cap=stopped_by_cap,
     )
 

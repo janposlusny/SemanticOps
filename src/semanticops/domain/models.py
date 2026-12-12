@@ -84,6 +84,10 @@ class ValidationPolicyError(ValueError):
     """Raised when an action violates contract limits or validation gates."""
 
 
+class CostBoundViolationError(ValidationPolicyError):
+    """Raised when provider expenditure exceeds its reserved worst-case bound."""
+
+
 class FieldSpec(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -148,6 +152,18 @@ class CostLimits(BaseModel):
     max_eval_cost: float = Field(gt=0)
     max_reprocessing_cost: float = Field(gt=0)
     max_cost_per_token_usd: float = Field(gt=0, default=0.00001)
+    per_request_overhead_tokens: int = Field(ge=0, default=16)
+    bound_safety_multiplier: float = Field(ge=1.0, default=1.0)
+    bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (
+        "estimated_conservative"
+    )
+    cost_bound_assumptions: str = (
+        "Assumes >=1 UTF-8 byte per input token plus per-request chat/JSON framing overhead "
+        "and configured max_tokens, without hidden SDK retries exceeding the chunk limit. "
+        "Represents a conservative estimate unless bound_guarantee='verified_provider_bound'. "
+        "If actual provider cost exceeds a reservation, actual spend is recorded and "
+        "execution halts until re-authorised."
+    )
 
 
 class ProductionExecutionPolicy(BaseModel):
@@ -262,6 +278,11 @@ class TransformationManifest(BaseModel):
     rollback_policy: RollbackPolicy
     max_result_retries: int
     max_cost_per_token_usd: float = 0.00001
+    per_request_overhead_tokens: int = 16
+    bound_safety_multiplier: float = 1.0
+    bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (
+        "estimated_conservative"
+    )
     production_execution_policy: ProductionExecutionPolicy
     base_release_id: str | None
     submitted_by: str
@@ -435,6 +456,8 @@ class ExecutionAttempt(BaseModel):
     estimated_cost_usd: float = 0.0
     reserved_budget_usd: float = 0.0
     recorded_spend_usd: float = 0.0
+    uncertain_spend_usd: float = 0.0
+    cost_bound_violated: bool = False
     error_message: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None

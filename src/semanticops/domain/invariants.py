@@ -9,6 +9,7 @@ import duckdb
 
 from semanticops.domain.hashing import current_results_view_name
 from semanticops.domain.models import AuthorisationKind, ManifestState, TransformationContract
+from semanticops.domain.money import micros_to_usd, usd_to_micros_floor
 
 
 def assert_invariants(
@@ -159,33 +160,114 @@ def assert_invariants(
         embedded = json.loads(manifest_json)
         assert embedded["release_id"] == release_id
 
-    # Invariant 8: cumulative recorded spend + reserved budget never exceeds plan budget.
+    # Invariant 8 (Addendum B): confirmed + uncertain + reserved never exceeds authorised
+    # budget, UNLESS a cost-bound violation has been recorded, in which case no reservation
+    # or post-violation attempt may occur without a newer budget authorisation.
     plans = cp_conn.execute(
         "SELECT plan_id, authorised_budget_usd FROM execution_plans WHERE transformation_id = ?",
         (tid,),
     ).fetchall()
     for plan_id, authorised_budget in plans:
-        extra_budget_row = cp_conn.execute(
+        extra_rows = cp_conn.execute(
             """
-            SELECT COALESCE(SUM(budget_amount_usd), 0.0)
+            SELECT budget_amount_usd, created_at
             FROM authorisations
-            WHERE execution_plan_id = ? AND kind = ?
+            WHERE execution_plan_id = ? AND kind = ? AND budget_amount_usd IS NOT NULL
+            ORDER BY created_at DESC
             """,
             (plan_id, AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value),
-        ).fetchone()
-        total_authorised = float(authorised_budget) + float(extra_budget_row[0])
+        ).fetchall()
+        total_authorised_micros = usd_to_micros_floor(float(authorised_budget)) + sum(
+            usd_to_micros_floor(float(r[0])) for r in extra_rows
+        )
+        latest_ext_at = str(extra_rows[0][1]) if extra_rows else None
+
         spend_row = cp_conn.execute(
             """
-            SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
+            SELECT COALESCE(
+                       SUM(
+                           confirmed_spend_micros + uncertain_spend_micros
+                           + reserved_budget_micros
+                       ),
+                       0
+                   ),
+                   COALESCE(SUM(reserved_budget_micros), 0),
+                   COALESCE(MAX(cost_bound_violated), 0),
+                   MAX(cost_bound_violated_at)
             FROM execution_attempts
             WHERE execution_plan_id = ?
             """,
             (plan_id,),
         ).fetchone()
-        used = float(spend_row[0])
-        assert used <= total_authorised + 1e-9, (
-            f"Invariant 8 violated for plan {plan_id}: {used} > {total_authorised}"
-        )
+        used_micros = int(spend_row[0]) if spend_row else 0
+        reserved_micros = int(spend_row[1]) if spend_row else 0
+        has_violation = bool(spend_row[2]) if spend_row else False
+        viol_at = str(spend_row[3]) if spend_row and spend_row[3] is not None else None
+
+        if used_micros > total_authorised_micros:
+            assert has_violation, (
+                f"Invariant 8 violated for plan {plan_id}: "
+                f"{micros_to_usd(used_micros):.6f} > {micros_to_usd(total_authorised_micros):.6f} "
+                "with no recorded cost-bound violation"
+            )
+            if viol_at is not None and (latest_ext_at is None or latest_ext_at <= viol_at):
+                assert reserved_micros == 0, (
+                    f"Invariant 8 violated: active reservation on {plan_id} after overrun"
+                )
+                post_viol = cp_conn.execute(
+                    """
+                    SELECT COUNT(*) FROM execution_attempts
+                    WHERE execution_plan_id = ? AND started_at > ?
+                    """,
+                    (plan_id, viol_at),
+                ).fetchone()
+                assert post_viol is not None and int(post_viol[0]) == 0, (
+                    f"Invariant 8 violated: new attempt started on {plan_id} after overrun"
+                )
+
+    # Production daily cap check (Addendum B): same overrun allowance & post-violation halt.
+    max_daily_micros = usd_to_micros_floor(contract.production_execution_policy.max_daily_cost)
+    prod_days = dp_conn.execute(
+        """
+        SELECT spend_date,
+               COALESCE(
+                   SUM(confirmed_spend_micros + uncertain_spend_micros + reserved_budget_micros),
+                   0
+               ),
+               COALESCE(SUM(reserved_budget_micros), 0),
+               BOOL_OR(cost_bound_violated),
+               MAX(cost_bound_violated_at)
+        FROM production_runs
+        WHERE transformation_id = ?
+        GROUP BY spend_date
+        """,
+        [tid],
+    ).fetchall()
+    for spend_date, used_m, res_m, has_viol, viol_at in prod_days:
+        if int(used_m) > max_daily_micros:
+            assert bool(has_viol), (
+                f"Invariant 8 violated for production {spend_date}: "
+                f"{micros_to_usd(int(used_m)):.6f} > "
+                f"{micros_to_usd(max_daily_micros):.6f}"
+            )
+            assert int(res_m) == 0, (
+                f"Invariant 8 violated: active reservation on {spend_date} after overrun"
+            )
+            if viol_at is not None:
+                post_runs = dp_conn.execute(
+                    """
+                    SELECT COUNT(*) FROM production_runs
+                    WHERE transformation_id = ? AND spend_date = ? AND started_at > ?
+                      AND (
+                          confirmed_spend_micros + uncertain_spend_micros
+                          + reserved_budget_micros
+                      ) > 0
+                    """,
+                    [tid, spend_date, viol_at],
+                ).fetchone()
+                assert post_runs is not None and int(post_runs[0]) == 0, (
+                    f"Invariant 8 violated: new spend on {spend_date} after cost-bound violation"
+                )
 
     # Invariant 5: committed results must be unique per logical key and parseable.
     dup_count = dp_conn.execute(

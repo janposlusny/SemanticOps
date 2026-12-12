@@ -39,6 +39,14 @@ cost_limits:
   max_eval_cost: 5.0
   max_reprocessing_cost: 50.0
   max_cost_per_token_usd: 0.00001
+  per_request_overhead_tokens: 16
+  bound_safety_multiplier: 1.0
+  bound_guarantee: estimated_conservative
+  cost_bound_assumptions: >-
+    Estimated limit assuming UTF-8 bytes >= tokens plus 16 framing/schema tokens
+    and configured max_tokens at max_cost_per_token_usd. Not a provider-wide
+    mathematical bound; actual expenditure exceeding a reservation is recorded,
+    execution stops immediately, and further spend requires re-authorisation.
 production_execution_policy:
   max_cost_per_run: 5.0
   max_daily_cost: 20.0

@@ -28,6 +28,7 @@ from semanticops.domain.models import (
     Authorisation,
     AuthorisationKind,
     AuthorizationError,
+    CostBoundViolationError,
     Draft,
     EvaluationMetrics,
     EvaluationRun,
@@ -47,6 +48,7 @@ from semanticops.domain.models import (
     ValidationPolicyError,
     utc_now,
 )
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
 from semanticops.inference.fake import (
     InferenceResult,
     UnsupportedConfigurationError,
@@ -477,6 +479,9 @@ class SemanticOpsService:
             rollback_policy=contract.rollback_policy,
             max_result_retries=contract.max_result_retries,
             max_cost_per_token_usd=contract.cost_limits.max_cost_per_token_usd,
+            per_request_overhead_tokens=contract.cost_limits.per_request_overhead_tokens,
+            bound_safety_multiplier=contract.cost_limits.bound_safety_multiplier,
+            bound_guarantee=contract.cost_limits.bound_guarantee,
             production_execution_policy=contract.production_execution_policy,
             base_release_id=base_release_id,
             submitted_by=actor.user_id,
@@ -889,18 +894,20 @@ class SemanticOpsService:
             source_version=source_ver,
         )
         pending_snapshot = records_missing_results(self.dp_conn, snapshot_rows, resolved)
-        estimated_cost = round(
-            sum(
+        estimated_cost_micros = sum(
+            usd_to_micros_ceil(
                 estimate_worst_case_record_cost_usd(
                     p.payload,
                     resolved.prompt_text,
                     resolved.inference_config,
                     resolved.max_cost_per_token_usd,
+                    per_request_overhead_tokens=resolved.per_request_overhead_tokens,
+                    bound_safety_multiplier=resolved.bound_safety_multiplier,
                 )
-                for p in pending_snapshot
-            ),
-            6,
+            )
+            for p in pending_snapshot
         )
+        estimated_cost = micros_to_usd(estimated_cost_micros)
 
         attempt = ExecutionAttempt(
             attempt_id=f"att_{uuid.uuid4().hex[:12]}",
@@ -924,18 +931,21 @@ class SemanticOpsService:
             chunk_idx = start_chunk_idx
             for i in range(0, len(items), chunk_size):
                 chunk = items[i : i + chunk_size]
-                chunk_reserve = round(
-                    sum(
+                item_reserves_micros = [
+                    usd_to_micros_ceil(
                         estimate_worst_case_record_cost_usd(
                             p.payload,
                             resolved.prompt_text,
                             resolved.inference_config,
                             resolved.max_cost_per_token_usd,
+                            per_request_overhead_tokens=resolved.per_request_overhead_tokens,
+                            bound_safety_multiplier=resolved.bound_safety_multiplier,
                         )
-                        for p in chunk
-                    ),
-                    6,
-                )
+                    )
+                    for p in chunk
+                ]
+                chunk_reserve_micros = sum(item_reserves_micros)
+                chunk_reserve = micros_to_usd(chunk_reserve_micros)
                 reserved_ok, remaining = sqlite_cp.reserve_additional_chunk_budget(
                     self.cp_conn,
                     attempt_id=attempt.attempt_id,
@@ -943,12 +953,10 @@ class SemanticOpsService:
                     chunk_reserve_usd=chunk_reserve,
                 )
                 if not reserved_ok:
-                    current_att = sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
                     sqlite_cp.finalize_execution_attempt(
                         self.cp_conn,
                         attempt.attempt_id,
                         state=AttemptState.BUDGET_EXHAUSTED,
-                        recorded_spend_usd=current_att.recorded_spend_usd,
                         error_message=(
                             f"Chunk budget ${chunk_reserve:.6f} exceeds remaining ${remaining:.6f}"
                         ),
@@ -958,39 +966,67 @@ class SemanticOpsService:
                     )
                     return False, chunk_idx
 
+                settlement_key = f"mat_chunk_{chunk_idx}"
                 outcomes: list[InferenceOutcome] = []
-                actual_chunk_spend = 0.0
-                for p in chunk:
-                    res = infer(
-                        str(p.payload.get("text") or ""),
-                        str(p.payload.get("language") or "en"),
-                        resolved.prompt_text,
-                        resolved.inference_config,
-                    )
-                    actual_chunk_spend += res.cost_usd
-                    outcomes.append(
-                        InferenceOutcome(
-                            input_record_id=p.record_id,
-                            input_revision=p.input_revision,
-                            output=res.output,
-                            error_code=res.error_code,
-                            cost_usd=res.cost_usd,
-                            tokens=res.prompt_tokens + res.completion_tokens,
+                confirmed_chunk_micros = 0
+                in_flight_idx: int | None = None
+                chunk_settled = False
+                try:
+                    for item_i, p in enumerate(chunk):
+                        in_flight_idx = item_i
+                        res = infer(
+                            str(p.payload.get("text") or ""),
+                            str(p.payload.get("language") or "en"),
+                            resolved.prompt_text,
+                            resolved.inference_config,
                         )
+                        in_flight_idx = None
+                        confirmed_chunk_micros += usd_to_micros_ceil(res.cost_usd)
+                        outcomes.append(
+                            InferenceOutcome(
+                                input_record_id=p.record_id,
+                                input_revision=p.input_revision,
+                                output=res.output,
+                                error_code=res.error_code,
+                                cost_usd=res.cost_usd,
+                                tokens=res.prompt_tokens + res.completion_tokens,
+                            )
+                        )
+                    write_results(
+                        self.dp_conn,
+                        outcomes,
+                        release=resolved,
+                        execution_attempt_id=attempt.attempt_id,
                     )
-                actual_chunk_spend = round(actual_chunk_spend, 6)
-                sqlite_cp.settle_chunk_budget(
-                    self.cp_conn,
-                    attempt_id=attempt.attempt_id,
-                    released_reserve_usd=chunk_reserve,
-                    actual_chunk_spend_usd=actual_chunk_spend,
-                )
-                write_results(
-                    self.dp_conn,
-                    outcomes,
-                    release=resolved,
-                    execution_attempt_id=attempt.attempt_id,
-                )
+                    sqlite_cp.settle_chunk_budget(
+                        self.cp_conn,
+                        attempt_id=attempt.attempt_id,
+                        released_reserve_usd=chunk_reserve,
+                        actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
+                        uncertain_spend_usd=0.0,
+                        settlement_key=settlement_key,
+                    )
+                    chunk_settled = True
+                except CostBoundViolationError:
+                    raise
+                except Exception:
+                    if not chunk_settled:
+                        uncertain_micros = (
+                            item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
+                        )
+                        try:
+                            sqlite_cp.settle_chunk_budget(
+                                self.cp_conn,
+                                attempt_id=attempt.attempt_id,
+                                released_reserve_usd=chunk_reserve,
+                                actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
+                                uncertain_spend_usd=micros_to_usd(uncertain_micros),
+                                settlement_key=settlement_key,
+                            )
+                        except CostBoundViolationError:
+                            pass
+                    raise
+
                 chunk_idx += 1
                 if faults is not None and faults.on_after_chunk is not None:
                     faults.on_after_chunk(chunk_idx)
@@ -1050,12 +1086,10 @@ class SemanticOpsService:
                     f"tolerance {plan.coverage_tolerance:.4f}"
                 )
 
-            final_att = sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
             sqlite_cp.finalize_execution_attempt(
                 self.cp_conn,
                 attempt.attempt_id,
                 state=AttemptState.SUCCEEDED,
-                recorded_spend_usd=final_att.recorded_spend_usd,
             )
             sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "COMPLETED")
             self._audit(
@@ -1071,12 +1105,10 @@ class SemanticOpsService:
                 },
             )
         except Exception as exc:
-            final_att = sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
             sqlite_cp.finalize_execution_attempt(
                 self.cp_conn,
                 attempt.attempt_id,
                 state=AttemptState.FAILED,
-                recorded_spend_usd=final_att.recorded_spend_usd,
                 error_message=str(exc),
             )
             sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "FAILED")

@@ -16,6 +16,7 @@ from semanticops.domain.models import (
     AuditEvent,
     Authorisation,
     AuthorisationKind,
+    CostBoundViolationError,
     Draft,
     EvaluationMetrics,
     EvaluationRun,
@@ -28,9 +29,9 @@ from semanticops.domain.models import (
     StateTransitionError,
     TransformationContract,
     TransformationManifest,
-    ValidationPolicyError,
     utc_now,
 )
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil, usd_to_micros_floor
 
 
 def connect_cp(db_path: Path) -> sqlite3.Connection:
@@ -197,9 +198,27 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             estimated_cost_usd REAL NOT NULL,
             reserved_budget_usd REAL NOT NULL CHECK (reserved_budget_usd >= 0.0),
             recorded_spend_usd REAL NOT NULL CHECK (recorded_spend_usd >= 0.0),
+            uncertain_spend_usd REAL NOT NULL DEFAULT 0.0 CHECK (uncertain_spend_usd >= 0.0),
+            reserved_budget_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
+            confirmed_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
+            uncertain_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
+            cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
+            cost_bound_violated_at TEXT,
             error_message TEXT,
             started_at TEXT,
             finished_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS attempt_chunk_settlements (
+            attempt_id TEXT NOT NULL REFERENCES execution_attempts(attempt_id),
+            settlement_key TEXT NOT NULL,
+            released_reserve_micros INTEGER NOT NULL CHECK (released_reserve_micros >= 0),
+            confirmed_spend_micros INTEGER NOT NULL CHECK (confirmed_spend_micros >= 0),
+            uncertain_spend_micros INTEGER NOT NULL CHECK (uncertain_spend_micros >= 0),
+            cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
+            reconciled INTEGER NOT NULL DEFAULT 0 CHECK (reconciled IN (0, 1)),
+            settled_at TEXT NOT NULL,
+            PRIMARY KEY (attempt_id, settlement_key)
         );
 
         CREATE TABLE IF NOT EXISTS publication_intents (
@@ -846,77 +865,126 @@ def update_execution_intent_status(conn: sqlite3.Connection, intent_id: str, sta
         )
 
 
+def _plan_budget_micros(conn: sqlite3.Connection, execution_plan_id: str) -> tuple[int, int, int]:
+    """Return (total_authorised_micros, used_or_reserved_micros, remaining_micros)."""
+    plan_row = conn.execute(
+        "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
+        (execution_plan_id,),
+    ).fetchone()
+    if plan_row is None:
+        raise KeyError(f"ExecutionPlan not found: {execution_plan_id}")
+    extra_rows = conn.execute(
+        """
+        SELECT budget_amount_usd
+        FROM authorisations
+        WHERE execution_plan_id = ? AND kind = ? AND budget_amount_usd IS NOT NULL
+        """,
+        (
+            execution_plan_id,
+            AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
+        ),
+    ).fetchall()
+    total_micros = usd_to_micros_floor(float(plan_row[0])) + sum(
+        usd_to_micros_floor(float(r[0])) for r in extra_rows
+    )
+    used_row = conn.execute(
+        """
+        SELECT COALESCE(
+            SUM(confirmed_spend_micros + uncertain_spend_micros + reserved_budget_micros),
+            0
+        )
+        FROM execution_attempts
+        WHERE execution_plan_id = ?
+        """,
+        (execution_plan_id,),
+    ).fetchone()
+    used_micros = int(used_row[0]) if used_row is not None else 0
+    return total_micros, used_micros, total_micros - used_micros
+
+
+def has_unresolved_plan_cost_bound_violation(
+    conn: sqlite3.Connection, execution_plan_id: str
+) -> bool:
+    """Return True if a recorded cost-bound violation has no later budget authorisation."""
+    viol_row = conn.execute(
+        """
+        SELECT MAX(cost_bound_violated_at)
+        FROM execution_attempts
+        WHERE execution_plan_id = ? AND cost_bound_violated = 1
+        """,
+        (execution_plan_id,),
+    ).fetchone()
+    viol_at = viol_row[0] if viol_row is not None else None
+    if viol_at is None:
+        return False
+    auth_row = conn.execute(
+        """
+        SELECT MAX(created_at)
+        FROM authorisations
+        WHERE execution_plan_id = ? AND kind = ?
+        """,
+        (execution_plan_id, AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value),
+    ).fetchone()
+    auth_at = auth_row[0] if auth_row is not None else None
+    return auth_at is None or str(auth_at) <= str(viol_at)
+
+
 def create_attempt_and_reserve_budget(
     conn: sqlite3.Connection,
     attempt: ExecutionAttempt,
     reserve_usd: float,
 ) -> tuple[bool, float]:
     """Atomically verify remaining cumulative plan budget and reserve for attempt."""
+    reserve_micros = usd_to_micros_ceil(reserve_usd)
     with transaction(conn, immediate=True):
-        plan_row = conn.execute(
-            "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
-            (attempt.execution_plan_id,),
-        ).fetchone()
-        if plan_row is None:
-            raise KeyError(f"ExecutionPlan not found: {attempt.execution_plan_id}")
-        extra_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(budget_amount_usd), 0.0)
-            FROM authorisations
-            WHERE execution_plan_id = ? AND kind = ?
-            """,
-            (
-                attempt.execution_plan_id,
-                AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
-            ),
-        ).fetchone()
-        total_budget = float(plan_row[0]) + float(extra_row[0])
+        if has_unresolved_plan_cost_bound_violation(conn, attempt.execution_plan_id):
+            raise CostBoundViolationError(
+                f"ExecutionPlan {attempt.execution_plan_id} has an unresolved cost-bound "
+                "violation; further inference is blocked until re-authorised"
+            )
+        _, _, remaining_micros = _plan_budget_micros(conn, attempt.execution_plan_id)
 
-        used_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
-            FROM execution_attempts
-            WHERE execution_plan_id = ?
-            """,
-            (attempt.execution_plan_id,),
-        ).fetchone()
-        already_used = float(used_row[0])
-        remaining = total_budget - already_used
-
-        if reserve_usd > remaining + 1e-9:
+        if reserve_micros > remaining_micros:
+            rem_usd = micros_to_usd(remaining_micros)
             exhausted = attempt.model_copy(
                 update={
                     "state": AttemptState.BUDGET_EXHAUSTED,
                     "reserved_budget_usd": 0.0,
                     "error_message": (
-                        f"Requested reservation ${reserve_usd:.6f} exceeds remaining "
-                        f"plan budget ${remaining:.6f}"
+                        f"Requested reservation ${micros_to_usd(reserve_micros):.6f} "
+                        f"exceeds remaining plan budget ${rem_usd:.6f}"
                     ),
                     "finished_at": utc_now(),
                 }
             )
             _insert_attempt_row(conn, exhausted)
-            return False, remaining
+            return False, rem_usd
 
+        reserved_usd_exact = micros_to_usd(reserve_micros)
         running = attempt.model_copy(
             update={
                 "state": AttemptState.RUNNING,
-                "reserved_budget_usd": reserve_usd,
+                "reserved_budget_usd": reserved_usd_exact,
                 "started_at": attempt.started_at or utc_now(),
             }
         )
         _insert_attempt_row(conn, running)
-        return True, remaining - reserve_usd
+        return True, micros_to_usd(remaining_micros - reserve_micros)
 
 
 def _insert_attempt_row(conn: sqlite3.Connection, attempt: ExecutionAttempt) -> None:
+    res_micros = usd_to_micros_ceil(attempt.reserved_budget_usd)
+    conf_micros = usd_to_micros_ceil(attempt.recorded_spend_usd)
+    unc_micros = usd_to_micros_ceil(attempt.uncertain_spend_usd)
     conn.execute(
         """
         INSERT INTO execution_attempts(
             attempt_id, execution_plan_id, execution_intent_id, transformation_id,
             release_id, state, source_snapshot_ref, estimated_cost_usd,
-            reserved_budget_usd, recorded_spend_usd, error_message, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            reserved_budget_usd, recorded_spend_usd, uncertain_spend_usd,
+            reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+            cost_bound_violated, cost_bound_violated_at, error_message, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             attempt.attempt_id,
@@ -927,8 +995,14 @@ def _insert_attempt_row(conn: sqlite3.Connection, attempt: ExecutionAttempt) -> 
             attempt.state.value,
             attempt.source_snapshot_ref,
             attempt.estimated_cost_usd,
-            attempt.reserved_budget_usd,
-            attempt.recorded_spend_usd,
+            micros_to_usd(res_micros),
+            micros_to_usd(conf_micros),
+            micros_to_usd(unc_micros),
+            res_micros,
+            conf_micros,
+            unc_micros,
+            1 if attempt.cost_bound_violated else 0,
+            utc_now().isoformat() if attempt.cost_bound_violated else None,
             attempt.error_message,
             attempt.started_at.isoformat() if attempt.started_at else None,
             attempt.finished_at.isoformat() if attempt.finished_at else None,
@@ -941,24 +1015,56 @@ def finalize_execution_attempt(
     attempt_id: str,
     *,
     state: AttemptState,
-    recorded_spend_usd: float,
+    recorded_spend_usd: float | None = None,
     error_message: str | None = None,
 ) -> None:
-    """Release reserved budget and record actual spend in one transaction."""
-    with transaction(conn):
+    """Finalize attempt state; convert unsettled reservations to uncertain spend on failure."""
+    with transaction(conn, immediate=True):
+        row = conn.execute(
+            """
+            SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
+            FROM execution_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+        curr_res = int(row[0])
+        curr_conf = int(row[1])
+        curr_unc = int(row[2])
+
+        is_failure = state in (AttemptState.FAILED, AttemptState.CANCELLED)
+        if recorded_spend_usd is not None:
+            target_conf = usd_to_micros_ceil(recorded_spend_usd)
+            delta_conf = max(0, target_conf - curr_conf)
+            unsettled = max(0, curr_res - delta_conf) if is_failure else 0
+            new_conf = target_conf
+        else:
+            unsettled = curr_res if is_failure else 0
+            new_conf = curr_conf
+        new_unc = curr_unc + unsettled
+
         conn.execute(
             """
             UPDATE execution_attempts
             SET state = ?,
                 reserved_budget_usd = 0.0,
+                reserved_budget_micros = 0,
                 recorded_spend_usd = ?,
+                confirmed_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                uncertain_spend_micros = ?,
                 error_message = ?,
                 finished_at = ?
             WHERE attempt_id = ?
             """,
             (
                 state.value,
-                recorded_spend_usd,
+                micros_to_usd(new_conf),
+                new_conf,
+                micros_to_usd(new_unc),
+                new_unc,
                 error_message,
                 utc_now().isoformat(),
                 attempt_id,
@@ -974,48 +1080,34 @@ def reserve_additional_chunk_budget(
     chunk_reserve_usd: float,
 ) -> tuple[bool, float]:
     """Atomically reserve budget for the next chunk against cumulative plan budget."""
+    chunk_micros = usd_to_micros_ceil(chunk_reserve_usd)
     with transaction(conn, immediate=True):
-        plan_row = conn.execute(
-            "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
-            (execution_plan_id,),
-        ).fetchone()
-        if plan_row is None:
-            raise KeyError(f"ExecutionPlan not found: {execution_plan_id}")
-        extra_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(budget_amount_usd), 0.0)
-            FROM authorisations
-            WHERE execution_plan_id = ? AND kind = ?
-            """,
-            (
-                execution_plan_id,
-                AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
-            ),
-        ).fetchone()
-        total_budget = float(plan_row[0]) + float(extra_row[0])
+        if has_unresolved_plan_cost_bound_violation(conn, execution_plan_id):
+            raise CostBoundViolationError(
+                f"ExecutionPlan {execution_plan_id} has an unresolved cost-bound "
+                "violation; further inference is blocked until re-authorised"
+            )
+        _, _, remaining_micros = _plan_budget_micros(conn, execution_plan_id)
+        if chunk_micros > remaining_micros:
+            return False, micros_to_usd(remaining_micros)
 
-        used_row = conn.execute(
-            """
-            SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
-            FROM execution_attempts
-            WHERE execution_plan_id = ?
-            """,
-            (execution_plan_id,),
+        row = conn.execute(
+            "SELECT reserved_budget_micros FROM execution_attempts WHERE attempt_id = ?",
+            (attempt_id,),
         ).fetchone()
-        already_used = float(used_row[0])
-        remaining = total_budget - already_used
-        if chunk_reserve_usd > remaining + 1e-9:
-            return False, remaining
-
+        if row is None:
+            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+        new_res = int(row[0]) + chunk_micros
         conn.execute(
             """
             UPDATE execution_attempts
-            SET reserved_budget_usd = reserved_budget_usd + ?
+            SET reserved_budget_micros = ?,
+                reserved_budget_usd = ?
             WHERE attempt_id = ?
             """,
-            (chunk_reserve_usd, attempt_id),
+            (new_res, micros_to_usd(new_res), attempt_id),
         )
-        return True, remaining - chunk_reserve_usd
+        return True, micros_to_usd(remaining_micros - chunk_micros)
 
 
 def settle_chunk_budget(
@@ -1024,26 +1116,199 @@ def settle_chunk_budget(
     attempt_id: str,
     released_reserve_usd: float,
     actual_chunk_spend_usd: float,
+    uncertain_spend_usd: float = 0.0,
+    settlement_key: str | None = None,
 ) -> None:
-    """Release chunk reservation and add actual chunk spend atomically.
+    """Release chunk reservation and add confirmed/uncertain spend idempotently.
 
-    Records actual spend and clears the chunk reservation even if actual spend
-    exceeds the reservation, then raises ValidationPolicyError to halt execution.
+    Always commits confirmed + uncertain expenditure and updates reservation first,
+    then raises CostBoundViolationError if total chunk spend exceeds the reservation.
     """
+    rel_micros = usd_to_micros_ceil(released_reserve_usd)
+    conf_micros = usd_to_micros_ceil(actual_chunk_spend_usd)
+    unc_micros = usd_to_micros_ceil(uncertain_spend_usd)
+    overrun = (conf_micros + unc_micros) > rel_micros
+    prior_overrun = False
+    now_iso = utc_now().isoformat()
+
     with transaction(conn, immediate=True):
+        if settlement_key is not None:
+            existing = conn.execute(
+                """
+                SELECT cost_bound_violated, confirmed_spend_micros,
+                       uncertain_spend_micros, released_reserve_micros
+                FROM attempt_chunk_settlements
+                WHERE attempt_id = ? AND settlement_key = ?
+                """,
+                (attempt_id, settlement_key),
+            ).fetchone()
+            if existing is not None:
+                prior_overrun = bool(existing[0])
+                if prior_overrun:
+                    raise CostBoundViolationError(
+                        f"Actual chunk spend "
+                        f"${micros_to_usd(int(existing[1]) + int(existing[2])):.6f} "
+                        f"exceeded worst-case reservation ${micros_to_usd(int(existing[3])):.6f}"
+                    )
+                return
+
+        row = conn.execute(
+            """
+            SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
+            FROM execution_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+        new_res = max(0, int(row[0]) - rel_micros)
+        new_conf = int(row[1]) + conf_micros
+        new_unc = int(row[2]) + unc_micros
+
+        if settlement_key is not None:
+            conn.execute(
+                """
+                INSERT INTO attempt_chunk_settlements(
+                    attempt_id, settlement_key, released_reserve_micros,
+                    confirmed_spend_micros, uncertain_spend_micros,
+                    cost_bound_violated, reconciled, settled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    attempt_id,
+                    settlement_key,
+                    rel_micros,
+                    conf_micros,
+                    unc_micros,
+                    1 if overrun else 0,
+                    now_iso,
+                ),
+            )
+
         conn.execute(
             """
             UPDATE execution_attempts
-            SET reserved_budget_usd = MAX(0.0, reserved_budget_usd - ?),
-                recorded_spend_usd = recorded_spend_usd + ?
+            SET reserved_budget_micros = ?,
+                reserved_budget_usd = ?,
+                confirmed_spend_micros = ?,
+                recorded_spend_usd = ?,
+                uncertain_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                cost_bound_violated = CASE WHEN ? = 1 THEN 1 ELSE cost_bound_violated END,
+                cost_bound_violated_at = CASE
+                    WHEN ? = 1 THEN ? ELSE cost_bound_violated_at
+                END
             WHERE attempt_id = ?
             """,
-            (released_reserve_usd, actual_chunk_spend_usd, attempt_id),
+            (
+                new_res,
+                micros_to_usd(new_res),
+                new_conf,
+                micros_to_usd(new_conf),
+                new_unc,
+                micros_to_usd(new_unc),
+                1 if overrun else 0,
+                1 if overrun else 0,
+                now_iso,
+                attempt_id,
+            ),
         )
-    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
-        raise ValidationPolicyError(
-            f"Actual chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
-            f"worst-case reservation ${released_reserve_usd:.6f}"
+
+    if overrun:
+        raise CostBoundViolationError(
+            f"Actual chunk spend ${micros_to_usd(conf_micros + unc_micros):.6f} exceeded "
+            f"worst-case reservation ${micros_to_usd(rel_micros):.6f}"
+        )
+
+
+def reconcile_attempt_uncertain_spend(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    settlement_key: str,
+    verified_total_chunk_spend_usd: float,
+) -> None:
+    """Idempotently replace uncertain spend for a settled chunk with verified provider usage."""
+    verified_micros = usd_to_micros_ceil(verified_total_chunk_spend_usd)
+    now_iso = utc_now().isoformat()
+    overrun = False
+    rel_micros = 0
+
+    with transaction(conn, immediate=True):
+        srow = conn.execute(
+            """
+            SELECT released_reserve_micros, confirmed_spend_micros,
+                   uncertain_spend_micros, reconciled
+            FROM attempt_chunk_settlements
+            WHERE attempt_id = ? AND settlement_key = ?
+            """,
+            (attempt_id, settlement_key),
+        ).fetchone()
+        if srow is None:
+            raise KeyError(f"Settlement record not found: {attempt_id}/{settlement_key}")
+        if int(srow[3]) == 1:
+            return
+        rel_micros = int(srow[0])
+        old_conf = int(srow[1])
+        old_unc = int(srow[2])
+        delta_conf = verified_micros - old_conf
+        overrun = verified_micros > rel_micros
+
+        arow = conn.execute(
+            """
+            SELECT confirmed_spend_micros, uncertain_spend_micros
+            FROM execution_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if arow is None:
+            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+        new_conf = max(0, int(arow[0]) + delta_conf)
+        new_unc = max(0, int(arow[1]) - old_unc)
+
+        conn.execute(
+            """
+            UPDATE attempt_chunk_settlements
+            SET confirmed_spend_micros = ?,
+                uncertain_spend_micros = 0,
+                cost_bound_violated = CASE WHEN ? = 1 THEN 1 ELSE cost_bound_violated END,
+                reconciled = 1,
+                settled_at = ?
+            WHERE attempt_id = ? AND settlement_key = ?
+            """,
+            (verified_micros, 1 if overrun else 0, now_iso, attempt_id, settlement_key),
+        )
+        conn.execute(
+            """
+            UPDATE execution_attempts
+            SET confirmed_spend_micros = ?,
+                recorded_spend_usd = ?,
+                uncertain_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                cost_bound_violated = CASE WHEN ? = 1 THEN 1 ELSE cost_bound_violated END,
+                cost_bound_violated_at = CASE
+                    WHEN ? = 1 THEN ? ELSE cost_bound_violated_at
+                END
+            WHERE attempt_id = ?
+            """,
+            (
+                new_conf,
+                micros_to_usd(new_conf),
+                new_unc,
+                micros_to_usd(new_unc),
+                1 if overrun else 0,
+                1 if overrun else 0,
+                now_iso,
+                attempt_id,
+            ),
+        )
+
+    if overrun:
+        raise CostBoundViolationError(
+            f"Verified chunk spend ${micros_to_usd(verified_micros):.6f} exceeded "
+            f"worst-case reservation ${micros_to_usd(rel_micros):.6f}"
         )
 
 
@@ -1051,34 +1316,12 @@ def get_plan_budget_summary(
     conn: sqlite3.Connection, execution_plan_id: str
 ) -> tuple[float, float, float]:
     """Return (total_authorised_usd, used_or_reserved_usd, remaining_usd)."""
-    plan_row = conn.execute(
-        "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
-        (execution_plan_id,),
-    ).fetchone()
-    if plan_row is None:
-        raise KeyError(f"ExecutionPlan not found: {execution_plan_id}")
-    extra_row = conn.execute(
-        """
-        SELECT COALESCE(SUM(budget_amount_usd), 0.0)
-        FROM authorisations
-        WHERE execution_plan_id = ? AND kind = ?
-        """,
-        (
-            execution_plan_id,
-            AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
-        ),
-    ).fetchone()
-    total_budget = float(plan_row[0]) + float(extra_row[0])
-    used_row = conn.execute(
-        """
-        SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
-        FROM execution_attempts
-        WHERE execution_plan_id = ?
-        """,
-        (execution_plan_id,),
-    ).fetchone()
-    used = float(used_row[0])
-    return total_budget, used, total_budget - used
+    total_micros, used_micros, rem_micros = _plan_budget_micros(conn, execution_plan_id)
+    return (
+        micros_to_usd(total_micros),
+        micros_to_usd(used_micros),
+        micros_to_usd(rem_micros),
+    )
 
 
 def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> ExecutionAttempt:
@@ -1086,7 +1329,8 @@ def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> Executio
         """
         SELECT attempt_id, execution_plan_id, execution_intent_id, transformation_id,
                release_id, state, source_snapshot_ref, estimated_cost_usd,
-               reserved_budget_usd, recorded_spend_usd, error_message, started_at, finished_at
+               reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+               cost_bound_violated, error_message, started_at, finished_at
         FROM execution_attempts WHERE attempt_id = ?
         """,
         (attempt_id,),
@@ -1102,11 +1346,13 @@ def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> Executio
         state=AttemptState(row[5]),
         source_snapshot_ref=row[6],
         estimated_cost_usd=float(row[7]),
-        reserved_budget_usd=float(row[8]),
-        recorded_spend_usd=float(row[9]),
-        error_message=row[10],
-        started_at=datetime.fromisoformat(row[11]) if row[11] else None,
-        finished_at=datetime.fromisoformat(row[12]) if row[12] else None,
+        reserved_budget_usd=micros_to_usd(int(row[8])),
+        recorded_spend_usd=micros_to_usd(int(row[9])),
+        uncertain_spend_usd=micros_to_usd(int(row[10])),
+        cost_bound_violated=bool(row[11]),
+        error_message=row[12],
+        started_at=datetime.fromisoformat(row[13]) if row[13] else None,
+        finished_at=datetime.fromisoformat(row[14]) if row[14] else None,
     )
 
 

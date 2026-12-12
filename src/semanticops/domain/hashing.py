@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 from semanticops.domain.models import (
@@ -14,6 +15,7 @@ from semanticops.domain.models import (
     TransformationContract,
     TransformationManifest,
 )
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
 
 
 def estimate_worst_case_record_cost_usd(
@@ -21,12 +23,28 @@ def estimate_worst_case_record_cost_usd(
     prompt_text: str,
     inference_config: InferenceConfig,
     max_cost_per_token_usd: float,
+    *,
+    per_request_overhead_tokens: int = 16,
+    bound_safety_multiplier: float = 1.0,
 ) -> float:
-    """Compute provable worst-case per-record cost bound (1 token >= 1 UTF-8 byte + max_tokens)."""
+    """Compute conservative per-record cost estimate in ceiling micro-USD.
+
+    Combines UTF-8 byte count (assuming >= 1 byte per BPE token), per-request chat/JSON
+    framing overhead, configured max_tokens, and optional safety multiplier. This is a
+    conservative estimate rather than a universal mathematical upper bound across
+    arbitrary provider tokenisers or billing schemes; runtime overruns record actual
+    expenditure and halt further inference.
+    """
     payload_bytes = sum(len(str(v).encode("utf-8")) for v in payload.values() if v is not None)
-    max_prompt_tokens = max(20, len(prompt_text.encode("utf-8")) + payload_bytes)
-    worst_case_tokens = max_prompt_tokens + inference_config.max_tokens
-    return round(worst_case_tokens * max_cost_per_token_usd, 6)
+    prompt_bytes = len(prompt_text.encode("utf-8"))
+    base_tokens = max(20, prompt_bytes + payload_bytes) + per_request_overhead_tokens
+    worst_case_tokens = Decimal(base_tokens + inference_config.max_tokens)
+    raw_usd = (
+        worst_case_tokens
+        * Decimal(str(max_cost_per_token_usd))
+        * Decimal(str(bound_safety_multiplier))
+    )
+    return micros_to_usd(usd_to_micros_ceil(raw_usd))
 
 
 def _canonical_value_str(value: Any, field_type: str) -> str:

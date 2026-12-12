@@ -18,6 +18,7 @@ from semanticops.domain.hashing import (
 )
 from semanticops.domain.models import (
     AuthorisationKind,
+    CostBoundViolationError,
     DeletionSemantics,
     FieldSpec,
     InferenceOutcome,
@@ -26,6 +27,7 @@ from semanticops.domain.models import (
     TransformationManifest,
     utc_now,
 )
+from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil, usd_to_micros_floor
 
 
 class PublicationConflictError(RuntimeError):
@@ -94,9 +96,27 @@ def init_dp_schema(conn: duckdb.DuckDBPyConnection) -> None:
             spend_date VARCHAR NOT NULL,
             reserved_budget_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (reserved_budget_usd >= 0.0),
             recorded_spend_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (recorded_spend_usd >= 0.0),
+            uncertain_spend_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (uncertain_spend_usd >= 0.0),
+            reserved_budget_micros BIGINT NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
+            confirmed_spend_micros BIGINT NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
+            uncertain_spend_micros BIGINT NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
+            cost_bound_violated BOOLEAN NOT NULL DEFAULT FALSE,
+            cost_bound_violated_at VARCHAR,
             status VARCHAR NOT NULL,
             started_at VARCHAR NOT NULL,
             finished_at VARCHAR
+        );
+
+        CREATE TABLE IF NOT EXISTS production_chunk_settlements (
+            run_id VARCHAR NOT NULL,
+            settlement_key VARCHAR NOT NULL,
+            released_reserve_micros BIGINT NOT NULL CHECK (released_reserve_micros >= 0),
+            confirmed_spend_micros BIGINT NOT NULL CHECK (confirmed_spend_micros >= 0),
+            uncertain_spend_micros BIGINT NOT NULL CHECK (uncertain_spend_micros >= 0),
+            cost_bound_violated BOOLEAN NOT NULL DEFAULT FALSE,
+            reconciled BOOLEAN NOT NULL DEFAULT FALSE,
+            settled_at VARCHAR NOT NULL,
+            PRIMARY KEY (run_id, settlement_key)
         );
 
         CREATE TABLE IF NOT EXISTS results (
@@ -380,8 +400,10 @@ def create_production_run(
             """
             INSERT INTO production_runs(
                 run_id, transformation_id, release_id, spend_date,
-                reserved_budget_usd, recorded_spend_usd, status, started_at, finished_at
-            ) VALUES (?, ?, ?, ?, 0.0, 0.0, 'RUNNING', ?, NULL)
+                reserved_budget_usd, recorded_spend_usd, uncertain_spend_usd,
+                reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
+                cost_bound_violated, cost_bound_violated_at, status, started_at, finished_at
+            ) VALUES (?, ?, ?, ?, 0.0, 0.0, 0.0, 0, 0, 0, FALSE, NULL, 'RUNNING', ?, NULL)
             """,
             [run_id, transformation_id, release_id, spend_date, utc_now().isoformat()],
         )
@@ -389,6 +411,25 @@ def create_production_run(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+def has_production_cost_bound_violation(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    transformation_id: str,
+    spend_date: str,
+    release_id: str,
+) -> bool:
+    """Return True if a cost-bound violation is recorded for this release and spend date."""
+    viol_row = conn.execute(
+        """
+        SELECT COUNT(*) FROM production_runs
+        WHERE transformation_id = ? AND spend_date = ? AND release_id = ?
+          AND cost_bound_violated = TRUE
+        """,
+        [transformation_id, spend_date, release_id],
+    ).fetchone()
+    return viol_row is not None and int(viol_row[0]) > 0
 
 
 def reserve_production_chunk_budget(
@@ -401,44 +442,78 @@ def reserve_production_chunk_budget(
     max_cost_per_run: float,
     max_daily_cost: float,
 ) -> bool:
-    """Atomically reserve chunk budget against both per-run and daily production caps."""
+    """Atomically reserve chunk budget against per-run and daily caps in integer micro-USD."""
+    chunk_micros = usd_to_micros_ceil(chunk_reserve_usd)
+    max_run_micros = usd_to_micros_floor(max_cost_per_run)
+    max_day_micros = usd_to_micros_floor(max_daily_cost)
+
     conn.execute("BEGIN TRANSACTION")
     try:
         run_row = conn.execute(
-            "SELECT reserved_budget_usd + recorded_spend_usd FROM production_runs WHERE run_id = ?",
+            """
+            SELECT release_id, reserved_budget_micros,
+                   confirmed_spend_micros, uncertain_spend_micros
+            FROM production_runs
+            WHERE run_id = ?
+            """,
             [run_id],
         ).fetchone()
-        run_used = float(run_row[0]) if run_row is not None else 0.0
+        if run_row is None:
+            raise KeyError(f"Production run not found: {run_id}")
+        release_id = str(run_row[0])
+        run_res = int(run_row[1])
+        run_used = run_res + int(run_row[2]) + int(run_row[3])
+
+        viol_row = conn.execute(
+            """
+            SELECT COUNT(*) FROM production_runs
+            WHERE transformation_id = ? AND spend_date = ? AND release_id = ?
+              AND cost_bound_violated = TRUE
+            """,
+            [transformation_id, spend_date, release_id],
+        ).fetchone()
+        if viol_row is not None and int(viol_row[0]) > 0:
+            conn.execute("COMMIT")
+            raise CostBoundViolationError(
+                f"Cost-bound violation recorded for {transformation_id} release {release_id} "
+                f"on {spend_date}; further inference blocked until contract/model is fixed"
+            )
 
         day_row = conn.execute(
             """
-            SELECT COALESCE(SUM(reserved_budget_usd + recorded_spend_usd), 0.0)
+            SELECT COALESCE(
+                SUM(confirmed_spend_micros + uncertain_spend_micros + reserved_budget_micros),
+                0
+            )
             FROM production_runs
             WHERE transformation_id = ? AND spend_date = ?
             """,
             [transformation_id, spend_date],
         ).fetchone()
-        day_used = float(day_row[0]) if day_row is not None else 0.0
+        day_used = int(day_row[0]) if day_row is not None else 0
 
-        if (
-            run_used + chunk_reserve_usd > max_cost_per_run + 1e-9
-            or day_used + chunk_reserve_usd > max_daily_cost + 1e-9
-        ):
+        if (run_used + chunk_micros > max_run_micros) or (day_used + chunk_micros > max_day_micros):
             conn.execute("COMMIT")
             return False
 
+        new_res = run_res + chunk_micros
         conn.execute(
             """
             UPDATE production_runs
-            SET reserved_budget_usd = reserved_budget_usd + ?
+            SET reserved_budget_micros = ?,
+                reserved_budget_usd = ?
             WHERE run_id = ?
             """,
-            [chunk_reserve_usd, run_id],
+            [new_res, micros_to_usd(new_res), run_id],
         )
         conn.execute("COMMIT")
         return True
     except Exception:
-        conn.execute("ROLLBACK")
+        if isinstance(conn, duckdb.DuckDBPyConnection):
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
         raise
 
 
@@ -448,31 +523,198 @@ def settle_production_chunk_budget(
     run_id: str,
     released_reserve_usd: float,
     actual_chunk_spend_usd: float,
+    uncertain_spend_usd: float = 0.0,
+    settlement_key: str | None = None,
 ) -> None:
-    """Release chunk reservation and add actual spend to production_runs.
+    """Release chunk reservation and add confirmed/uncertain spend idempotently.
 
-    Always commits actual spend before raising ValueError on reservation overrun
-    so the daily spend ledger never undercounts incurred cost.
+    Always commits confirmed + uncertain expenditure first so ledgers never undercount
+    incurred cost, then raises CostBoundViolationError on overrun.
     """
+    rel_micros = usd_to_micros_ceil(released_reserve_usd)
+    conf_micros = usd_to_micros_ceil(actual_chunk_spend_usd)
+    unc_micros = usd_to_micros_ceil(uncertain_spend_usd)
+    overrun = (conf_micros + unc_micros) > rel_micros
+    now_iso = utc_now().isoformat()
+
     conn.execute("BEGIN TRANSACTION")
     try:
+        if settlement_key is not None:
+            existing = conn.execute(
+                """
+                SELECT cost_bound_violated, confirmed_spend_micros,
+                       uncertain_spend_micros, released_reserve_micros
+                FROM production_chunk_settlements
+                WHERE run_id = ? AND settlement_key = ?
+                """,
+                [run_id, settlement_key],
+            ).fetchone()
+            if existing is not None:
+                prior_overrun = bool(existing[0])
+                conn.execute("COMMIT")
+                if prior_overrun:
+                    raise CostBoundViolationError(
+                        f"Actual production chunk spend "
+                        f"${micros_to_usd(int(existing[1]) + int(existing[2])):.6f} "
+                        f"exceeded worst-case reservation ${micros_to_usd(int(existing[3])):.6f}"
+                    )
+                return
+
+        run_row = conn.execute(
+            """
+            SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
+            FROM production_runs WHERE run_id = ?
+            """,
+            [run_id],
+        ).fetchone()
+        if run_row is None:
+            raise KeyError(f"Production run not found: {run_id}")
+        new_res = max(0, int(run_row[0]) - rel_micros)
+        new_conf = int(run_row[1]) + conf_micros
+        new_unc = int(run_row[2]) + unc_micros
+
+        if settlement_key is not None:
+            conn.execute(
+                """
+                INSERT INTO production_chunk_settlements(
+                    run_id, settlement_key, released_reserve_micros,
+                    confirmed_spend_micros, uncertain_spend_micros,
+                    cost_bound_violated, reconciled, settled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, FALSE, ?)
+                """,
+                [run_id, settlement_key, rel_micros, conf_micros, unc_micros, overrun, now_iso],
+            )
+
         conn.execute(
             """
             UPDATE production_runs
-            SET reserved_budget_usd = GREATEST(0.0, reserved_budget_usd - ?),
-                recorded_spend_usd = recorded_spend_usd + ?
+            SET reserved_budget_micros = ?,
+                reserved_budget_usd = ?,
+                confirmed_spend_micros = ?,
+                recorded_spend_usd = ?,
+                uncertain_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                cost_bound_violated = CASE WHEN ? THEN TRUE ELSE cost_bound_violated END,
+                cost_bound_violated_at = CASE WHEN ? THEN ? ELSE cost_bound_violated_at END
             WHERE run_id = ?
             """,
-            [released_reserve_usd, actual_chunk_spend_usd, run_id],
+            [
+                new_res,
+                micros_to_usd(new_res),
+                new_conf,
+                micros_to_usd(new_conf),
+                new_unc,
+                micros_to_usd(new_unc),
+                overrun,
+                overrun,
+                now_iso,
+                run_id,
+            ],
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
         raise
-    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
-        raise ValueError(
-            f"Actual production chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
-            f"worst-case reservation ${released_reserve_usd:.6f}"
+    if overrun:
+        raise CostBoundViolationError(
+            f"Actual production chunk spend ${micros_to_usd(conf_micros + unc_micros):.6f} "
+            f"exceeded worst-case reservation ${micros_to_usd(rel_micros):.6f}"
+        )
+
+
+def reconcile_production_uncertain_spend(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    run_id: str,
+    settlement_key: str,
+    verified_total_chunk_spend_usd: float,
+) -> None:
+    """Idempotently replace uncertain spend for a production chunk with verified provider usage."""
+    verified_micros = usd_to_micros_ceil(verified_total_chunk_spend_usd)
+    now_iso = utc_now().isoformat()
+    overrun = False
+    rel_micros = 0
+
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        srow = conn.execute(
+            """
+            SELECT released_reserve_micros, confirmed_spend_micros,
+                   uncertain_spend_micros, reconciled
+            FROM production_chunk_settlements
+            WHERE run_id = ? AND settlement_key = ?
+            """,
+            [run_id, settlement_key],
+        ).fetchone()
+        if srow is None:
+            raise KeyError(f"Production settlement not found: {run_id}/{settlement_key}")
+        if bool(srow[3]):
+            conn.execute("COMMIT")
+            return
+        rel_micros = int(srow[0])
+        old_conf = int(srow[1])
+        old_unc = int(srow[2])
+        delta_conf = verified_micros - old_conf
+        overrun = verified_micros > rel_micros
+
+        rrow = conn.execute(
+            "SELECT confirmed_spend_micros, uncertain_spend_micros "
+            "FROM production_runs WHERE run_id = ?",
+            [run_id],
+        ).fetchone()
+        if rrow is None:
+            raise KeyError(f"Production run not found: {run_id}")
+        new_conf = max(0, int(rrow[0]) + delta_conf)
+        new_unc = max(0, int(rrow[1]) - old_unc)
+
+        conn.execute(
+            """
+            UPDATE production_chunk_settlements
+            SET confirmed_spend_micros = ?,
+                uncertain_spend_micros = 0,
+                cost_bound_violated = CASE WHEN ? THEN TRUE ELSE cost_bound_violated END,
+                reconciled = TRUE,
+                settled_at = ?
+            WHERE run_id = ? AND settlement_key = ?
+            """,
+            [verified_micros, overrun, now_iso, run_id, settlement_key],
+        )
+        conn.execute(
+            """
+            UPDATE production_runs
+            SET confirmed_spend_micros = ?,
+                recorded_spend_usd = ?,
+                uncertain_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                cost_bound_violated = CASE WHEN ? THEN TRUE ELSE cost_bound_violated END,
+                cost_bound_violated_at = CASE WHEN ? THEN ? ELSE cost_bound_violated_at END
+            WHERE run_id = ?
+            """,
+            [
+                new_conf,
+                micros_to_usd(new_conf),
+                new_unc,
+                micros_to_usd(new_unc),
+                overrun,
+                overrun,
+                now_iso,
+                run_id,
+            ],
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    if overrun:
+        raise CostBoundViolationError(
+            f"Verified production chunk spend ${micros_to_usd(verified_micros):.6f} "
+            f"exceeded worst-case reservation ${micros_to_usd(rel_micros):.6f}"
         )
 
 
@@ -483,29 +725,62 @@ def finish_production_run(
     recorded_spend_usd: float | None = None,
     status: str = "SUCCEEDED",
 ) -> None:
+    """Finalize production run; convert unsettled reservations to uncertain spend on failure."""
     conn.execute("BEGIN TRANSACTION")
     try:
-        if recorded_spend_usd is None:
-            conn.execute(
-                """
-                UPDATE production_runs
-                SET reserved_budget_usd = 0.0, status = ?, finished_at = ?
-                WHERE run_id = ?
-                """,
-                [status, utc_now().isoformat(), run_id],
-            )
+        row = conn.execute(
+            """
+            SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
+            FROM production_runs WHERE run_id = ?
+            """,
+            [run_id],
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Production run not found: {run_id}")
+        curr_res = int(row[0])
+        curr_conf = int(row[1])
+        curr_unc = int(row[2])
+
+        is_failure = status != "SUCCEEDED"
+        if recorded_spend_usd is not None:
+            target_conf = usd_to_micros_ceil(recorded_spend_usd)
+            delta_conf = max(0, target_conf - curr_conf)
+            unsettled = max(0, curr_res - delta_conf) if is_failure else 0
+            new_conf = target_conf
         else:
-            conn.execute(
-                """
-                UPDATE production_runs
-                SET reserved_budget_usd = 0.0, recorded_spend_usd = ?, status = ?, finished_at = ?
-                WHERE run_id = ?
-                """,
-                [recorded_spend_usd, status, utc_now().isoformat(), run_id],
-            )
+            unsettled = curr_res if is_failure else 0
+            new_conf = curr_conf
+        new_unc = curr_unc + unsettled
+
+        conn.execute(
+            """
+            UPDATE production_runs
+            SET reserved_budget_usd = 0.0,
+                reserved_budget_micros = 0,
+                confirmed_spend_micros = ?,
+                recorded_spend_usd = ?,
+                uncertain_spend_micros = ?,
+                uncertain_spend_usd = ?,
+                status = ?,
+                finished_at = ?
+            WHERE run_id = ?
+            """,
+            [
+                new_conf,
+                micros_to_usd(new_conf),
+                new_unc,
+                micros_to_usd(new_unc),
+                status,
+                utc_now().isoformat(),
+                run_id,
+            ],
+        )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
         raise
 
 
@@ -514,13 +789,16 @@ def get_daily_production_spend_dp(
 ) -> float:
     row = conn.execute(
         """
-        SELECT COALESCE(SUM(reserved_budget_usd + recorded_spend_usd), 0.0)
+        SELECT COALESCE(
+            SUM(confirmed_spend_micros + uncertain_spend_micros + reserved_budget_micros),
+            0
+        )
         FROM production_runs
         WHERE transformation_id = ? AND spend_date = ?
         """,
         [transformation_id, spend_date],
     ).fetchone()
-    return float(row[0]) if row is not None else 0.0
+    return micros_to_usd(int(row[0])) if row is not None else 0.0
 
 
 def get_committed_result_keys(

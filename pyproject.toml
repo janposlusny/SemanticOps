@@ -18,6 +18,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "hypothesis==6.173.2",
     "mypy==2.4.1",
     "prek==0.6.1",
     "pytest==9.2.0",

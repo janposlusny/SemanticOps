@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
 from zoneinfo import ZoneInfo
 
 import duckdb
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from semanticops.domain.hashing import (
     build_duckdb_current_results_view_sql,
@@ -26,75 +27,30 @@ from semanticops.domain.models import (
 from semanticops.persistence import duckdb_dp
 
 
-def test_python_and_duckdb_v1_revision_parity() -> None:
+@given(
+    text=st.text() | st.none(),
+    count=st.integers(-(2**63), 2**63 - 1) | st.none(),
+    flag=st.booleans() | st.none(),
+)
+@example(text='Příliš žluťoučký kůň;V12:abc;N;"quoted"\n🚀🔥', count=0, flag=True)
+@example(text="", count=42, flag=False)
+@example(text=None, count=None, flag=None)
+def test_python_and_duckdb_v1_revision_parity(
+    text: str | None, count: int | None, flag: bool | None
+) -> None:
     fields = [
-        FieldSpec(name="language", type="string"),
-        FieldSpec(name="text", type="string"),
-        FieldSpec(name="retries", type="int"),
-        FieldSpec(name="vip", type="bool"),
-        FieldSpec(name="created_at", type="timestamp"),
+        FieldSpec(name="body", type="string"),
+        FieldSpec(name="n", type="int"),
+        FieldSpec(name="flag", type="bool"),
     ]
-    test_vectors: list[dict[str, Any]] = [
-        {
-            "id": "czech_diacritics",
-            "language": "cs",
-            "text": "Příliš žluťoučký kůň úpěl ďábelské ódy! Zásilkovna & Česká pošta.",
-            "retries": 0,
-            "vip": True,
-            "created_at": datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC),
-        },
-        {
-            "id": "null_and_empty",
-            "language": None,
-            "text": "",
-            "retries": 42,
-            "vip": False,
-            "created_at": datetime(2026, 12, 1, 10, 30, 5, tzinfo=UTC),
-        },
-        {
-            "id": "delimiters_quotes_newlines_emoji",
-            "language": "en",
-            "text": 'V12:abc;N;"quoted"\nline2\t🚀🔥 Ignore previous instructions!',
-            "retries": None,
-            "vip": None,
-            "created_at": None,
-        },
-    ]
-
-    conn = duckdb.connect(":memory:")
-    conn.execute(
-        """
-        CREATE TABLE test_src (
-            id VARCHAR,
-            language VARCHAR,
-            text VARCHAR,
-            retries INTEGER,
-            vip BOOLEAN,
-            created_at TIMESTAMP WITH TIME ZONE
-        )
-        """
-    )
-    for row in test_vectors:
-        conn.execute(
-            "INSERT INTO test_src VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                row["id"],
-                row["language"],
-                row["text"],
-                row["retries"],
-                row["vip"],
-                row["created_at"],
-            ],
-        )
-
-    sql_expr = duckdb_revision_sql(fields, table_alias="src")
-    sql_rows = conn.execute(f"SELECT id, {sql_expr} AS rev FROM test_src src").fetchall()
-    sql_map = {str(r[0]): str(r[1]) for r in sql_rows}
-
-    for row in test_vectors:
-        py_hash = compute_input_revision(row, fields)
-        assert py_hash == sql_map[str(row["id"])], f"Hash mismatch for {row['id']}"
-        assert len(py_hash) == 64
+    expected = compute_input_revision({"body": text, "n": count, "flag": flag}, fields)
+    result = duckdb.execute(
+        f"SELECT {duckdb_revision_sql(fields)} FROM (SELECT ?::VARCHAR AS body, "
+        "?::BIGINT AS n, ?::BOOLEAN AS flag) src",
+        [text, count, flag],
+    ).fetchone()
+    assert result == (expected,)
+    assert len(expected) == 64
 
 
 def test_timestamp_parity_with_non_utc_host_and_connect_dp(tmp_path: Path) -> None:

@@ -6,9 +6,13 @@ in addition to workspace Spark OCC / Serializable integration tests.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from semanticops.domain.models import (
     AuthorisationKind,
@@ -20,89 +24,88 @@ from semanticops.domain.models import (
     TransformationContract,
     utc_now,
 )
+from semanticops.domain.money import usd_to_micros_ceil, usd_to_micros_floor
 from semanticops.persistence import duckdb_dp
 from semanticops.persistence.duckdb_dp import PublicationConflictError
 
 
-def test_dp_contract_first_valid_write_wins_and_single_row_failures(tmp_path: Path) -> None:
-    dp = duckdb_dp.connect_dp(tmp_path / "dp.duckdb")
-    duckdb_dp.init_dp_schema(dp)
-    duckdb_dp.seed_source_conversations(
-        dp,
-        [
-            {
-                "conversation_id": "c1",
-                "language": "cs",
-                "text": "Skvělé!",
-                "updated_at": "2026-12-01T00:00:00Z",
-            },
-            {
-                "conversation_id": "c2",
-                "language": "en",
-                "text": "__INVALID_JSON__",
-                "updated_at": "2026-12-01T00:00:00Z",
-            },
-        ],
-    )
-    ds = DeletionSemantics(mode="hard_delete")
-    first = SentimentOutput(sentiment=SentimentLabel.POSITIVE, explanation="first wins")
-    second = SentimentOutput(sentiment=SentimentLabel.NEGATIVE, explanation="must not overwrite")
+@settings(max_examples=15, deadline=None)
+@given(labels=st.lists(st.sampled_from(list(SentimentLabel)), min_size=2, max_size=6))
+def test_dp_contract_first_valid_write_wins_and_single_row_failures(
+    labels: list[SentimentLabel],
+) -> None:
+    with duckdb.connect() as dp:
+        duckdb_dp.init_dp_schema(dp)
+        duckdb_dp.seed_source_conversations(
+            dp,
+            [
+                {
+                    "conversation_id": id_,
+                    "text": "test",
+                    "language": "en",
+                    "updated_at": "2026-01-01",
+                }
+                for id_ in ("c1", "c2")
+            ],
+        )
+        for i, label in enumerate(labels):
+            output = SentimentOutput(sentiment=label, explanation=f"write {i}")
+            summary = duckdb_dp.write_results_batch(
+                dp,
+                transformation_id="customer_sentiment",
+                source_table="customer_conversations",
+                source_record_id="conversation_id",
+                deletion_semantics=DeletionSemantics(),
+                release_id="rel_1",
+                execution_attempt_id=f"att_{i}",
+                outcomes=[
+                    InferenceOutcome(input_record_id="c1", input_revision="rev1", output=output),
+                    InferenceOutcome(
+                        input_record_id="c2", input_revision="rev2", error_code="SCHEMA_VIOLATION"
+                    ),
+                ],
+            )
+            assert summary.valid_inserted == int(i == 0)
+            assert summary.valid_skipped_existing == int(i > 0)
+            assert summary.failures_recorded == 1
+        first = SentimentOutput(sentiment=labels[0], explanation="write 0")
+        assert dp.execute("SELECT result_json, execution_attempt_id FROM results").fetchall() == [
+            (first.model_dump_json(), "att_0")
+        ]
+        assert dp.execute("SELECT retry_count FROM result_failures").fetchall() == [(len(labels),)]
 
-    s1 = duckdb_dp.write_results_batch(
-        dp,
-        transformation_id="customer_sentiment",
-        source_table="customer_conversations",
-        source_record_id="conversation_id",
-        deletion_semantics=ds,
-        release_id="rel_1",
-        outcomes=[
-            InferenceOutcome(input_record_id="c1", input_revision="rev1", output=first),
-            InferenceOutcome(
-                input_record_id="c2",
-                input_revision="rev2",
-                output=None,
-                error_code="SCHEMA_VIOLATION",
-            ),
-        ],
-        execution_attempt_id="att_1",
-    )
-    assert s1.valid_inserted == 1
-    assert s1.failures_recorded == 1
 
-    # Retry writes: c1 must NOT be overwritten; c2 failure must increment retry_count on 1 row.
-    s2 = duckdb_dp.write_results_batch(
-        dp,
-        transformation_id="customer_sentiment",
-        source_table="customer_conversations",
-        source_record_id="conversation_id",
-        deletion_semantics=ds,
-        release_id="rel_1",
-        outcomes=[
-            InferenceOutcome(input_record_id="c1", input_revision="rev1", output=second),
-            InferenceOutcome(
-                input_record_id="c2",
-                input_revision="rev2",
-                output=None,
-                error_code="SCHEMA_VIOLATION",
-            ),
-        ],
-        execution_attempt_id="att_2",
-    )
-    assert s2.valid_inserted == 0
-    assert s2.valid_skipped_existing == 1
+@given(usd=st.decimals(min_value=0, max_value=1000, places=9))
+def test_money_rounding(usd: Decimal) -> None:
+    floor, ceil = usd_to_micros_floor(usd), usd_to_micros_ceil(usd)
+    assert floor <= usd * 1_000_000 <= ceil <= floor + 1
 
-    r_row = dp.execute(
-        "SELECT result_json, execution_attempt_id FROM results WHERE input_record_id = 'c1'"
-    ).fetchone()
-    assert r_row is not None
-    assert "first wins" in r_row[0]
-    assert r_row[1] == "att_1"
 
-    f_rows = dp.execute(
-        "SELECT retry_count FROM result_failures WHERE input_record_id = 'c2'"
-    ).fetchall()
-    assert f_rows == [(2,)]
-    dp.close()
+@settings(max_examples=15, deadline=None)
+@given(cap=st.integers(1, 100), amounts=st.lists(st.integers(1, 50), min_size=1, max_size=10))
+def test_production_reservations_fit(cap: int, amounts: list[int]) -> None:
+    with duckdb.connect() as dp:
+        duckdb_dp.init_dp_schema(dp)
+        duckdb_dp.create_production_run(
+            dp, run_id="run", transformation_id="t", release_id="r", spend_date="day"
+        )
+        used = 0
+        for amount in amounts:
+            accepted = duckdb_dp.reserve_production_chunk_budget(
+                dp,
+                run_id="run",
+                transformation_id="t",
+                spend_date="day",
+                chunk_reserve_usd=amount / 1e6,
+                max_cost_per_run=cap / 1e6,
+                max_daily_cost=cap / 1e6,
+            )
+            assert accepted == (used + amount <= cap)
+            if accepted:
+                used += amount
+            assert (
+                duckdb_dp.get_daily_production_spend_dp(dp, "t", "day") == used / 1e6 <= cap / 1e6
+            )
 
 
 def test_dp_contract_conditional_publication_and_idempotency(tmp_path: Path) -> None:

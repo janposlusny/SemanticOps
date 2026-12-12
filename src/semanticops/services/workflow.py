@@ -45,7 +45,6 @@ from semanticops.domain.models import (
     ExecutionIntent,
     ExecutionPlan,
     InferenceConfig,
-    InferenceOutcome,
     ManifestState,
     PublicationIntent,
     PublicationRecord,
@@ -69,11 +68,9 @@ from semanticops.persistence.duckdb_dp import WriteSummary
 from semanticops.pipeline import (
     PendingRecord,
     ResolvedRelease,
-    begin_production_run,
-    records_missing_results,
     run_chunks,
     run_production_batch,
-    write_results,
+    run_production_records,
 )
 
 Classifier = Callable[[str, str, str, InferenceConfig], InferenceResult]
@@ -1119,6 +1116,20 @@ class SemanticOpsService:
             deletion_semantics=manifest.deletion_semantics,
         )
 
+    def _missing_records(
+        self, rows: list[duckdb_dp.SourceRow], release: ResolvedRelease
+    ) -> list[PendingRecord]:
+        """Pinned and rollback releases cannot use the current publication's view."""
+        keys = self.dp_conn, release.transformation_id, release.release_id
+        skip = duckdb_dp.get_committed_result_keys(*keys)
+        skip.update(duckdb_dp.get_exhausted_failure_keys(*keys, release.max_result_retries))
+        pending = []
+        for row in rows:
+            revision = compute_input_revision(row.payload, release.input_fields)
+            if (row.record_id, revision) not in skip:
+                pending.append(PendingRecord(row.record_id, revision, row.payload))
+        return pending
+
     def _check_coverage(
         self,
         rows: list[duckdb_dp.SourceRow],
@@ -1168,7 +1179,7 @@ class SemanticOpsService:
             input_fields=resolved.input_fields,
             source_version=source_ver,
         )
-        pending_snapshot = records_missing_results(self.dp_conn, snapshot_rows, resolved)
+        pending_snapshot = self._missing_records(snapshot_rows, resolved)
         attempt = ExecutionAttempt(
             attempt_id=f"att_{uuid.uuid4().hex[:12]}",
             execution_plan_id=intent.execution_plan_id,
@@ -1240,7 +1251,7 @@ class SemanticOpsService:
         def batches() -> Iterator[list[PendingRecord]]:
             yield pending_snapshot
             # Read live data only after every snapshot chunk has been committed.
-            yield records_missing_results(self.dp_conn, self._live_rows(manifest), resolved)
+            yield self._missing_records(self._live_rows(manifest), resolved)
 
         # Start with zero reserved. Each chunk reserves independently.
         ok_init, _ = sqlite_cp.create_attempt_and_reserve_budget(
@@ -1500,6 +1511,7 @@ class SemanticOpsService:
         expected_generation: int,
         reason: str,
         now_override: datetime | None = None,
+        classify_fn: Classifier = _classify,
     ) -> PublicationRecord:
         """Roll back to an earlier published release as a new generation after catch-up."""
         pubs = duckdb_dp.list_publications(self.dp_conn, transformation_id)
@@ -1551,25 +1563,21 @@ class SemanticOpsService:
         )
         sqlite_cp.save_authorisation(self.cp_conn, auth)
 
-        # Catch up any live revisions modified since target release using a tracked production run.
         resolved = ResolvedRelease.from_manifest(target_manifest)
-        live_rows = self._live_rows(target_manifest)
-        missing = records_missing_results(self.dp_conn, live_rows, resolved)
+        missing = self._missing_records(self._live_rows(target_manifest), resolved)
         if missing:
-            guard = begin_production_run(self.dp_conn, resolved)
-            outcomes: list[InferenceOutcome] = []
-            for item in missing:
-                res = _classify_record(item.payload, resolved)
-                guard.record_spend(res.cost_usd)
-                outcomes.append(item.outcome(res))
-            write_results(
-                self.dp_conn, outcomes, release=resolved, execution_attempt_id=guard.run_id
+            result = run_production_records(
+                self.dp_conn,
+                resolved,
+                missing,
+                classify_fn=partial(_classify_record, infer=classify_fn),
             )
-            guard.finish()
+            if result.stopped_by_cap:
+                raise ValidationPolicyError("Rollback catch-up stopped at the production spend cap")
 
         duckdb_dp.sweep_erased_results(self.dp_conn)
         self._check_coverage(
-            live_rows,
+            self._live_rows(target_manifest),
             target_manifest,
             target_manifest.coverage_tolerance,
             label="Rollback coverage",

@@ -308,32 +308,44 @@ def test_a_concurrent_approvals_yield_single_authorisation_and_intent(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
-def test_b_production_partial_spend_is_accounted(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rollback", [False, True], ids=["production", "rollback"])
+def test_b_production_partial_spend_is_accounted(tmp_path: Path, rollback: bool) -> None:
     svc, contract = _published_with_new_records(tmp_path)
     spent = {"calls": 0, "usd": 0.0}
 
-    def flaky(payload: dict[str, Any], release: ResolvedRelease) -> InferenceResult:
+    def flaky(text: str, language: str, prompt: str, config: InferenceConfig) -> InferenceResult:
         spent["calls"] += 1
         if spent["calls"] == 4:
-            raise RuntimeError("provider timeout")
-        res = classify_text(
-            text=str(payload["text"]),
-            language=str(payload["language"]),
-            prompt_text=release.prompt_text,
-            config=release.inference_config,
-        )
+            raise TimeoutError("provider timeout")
+        res = classify_text(text=text, language=language, prompt_text=prompt, config=config)
         spent["usd"] += res.cost_usd
         return res
 
     try:
-        day = date.today().isoformat()
-        with pytest.raises(RuntimeError, match="provider timeout"):
-            run_production_batch(
-                svc.dp_conn,
-                transformation_id=contract.transformation_id,
-                classify_fn=flaky,
-                spend_date=day,
-            )
+        day = utc_now().date().isoformat()
+        tid = contract.transformation_id
+        with pytest.raises(TimeoutError, match="provider timeout"):
+            if rollback:
+                svc.rollback_to_release(
+                    local_identities()["bob"],
+                    transformation_id=tid,
+                    target_release_id=pipeline_mod.resolve_published_release(
+                        svc.dp_conn, tid
+                    ).release_id,
+                    expected_generation=1,
+                    reason="timeout test",
+                    classify_fn=flaky,
+                )
+            else:
+                run_production_batch(
+                    svc.dp_conn,
+                    transformation_id=tid,
+                    classify_fn=lambda row, r: flaky(
+                        row["text"], row["language"], r.prompt_text, r.inference_config
+                    ),
+                    spend_date=day,
+                )
+        assert duckdb_dp.get_current_generation(svc.dp_conn, tid) == 1
         assert spent["usd"] > 0
         accounted = duckdb_dp.get_daily_production_spend_dp(
             svc.dp_conn, contract.transformation_id, day
@@ -348,7 +360,7 @@ def test_b_production_partial_spend_is_accounted(tmp_path: Path) -> None:
         ).fetchone()
         assert row is not None
         assert int(row[0]) == 0
-        assert int(row[1]) >= int(round(spent["usd"] * 1_000_000)) - 1
+        assert int(row[1]) == round(spent["usd"] * 1_000_000)
         assert int(row[2]) > 0
         assert row[3] == "FAILED"
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
@@ -388,6 +400,7 @@ def test_b_materialisation_partial_spend_is_accounted(tmp_path: Path) -> None:
         assert att is not None
         assert att.state == AttemptState.FAILED
         assert att.reserved_budget_usd == pytest.approx(0.0)
+        assert att.estimated_cost_usd >= used
         assert att.recorded_spend_usd >= spent["usd"] - 1e-9
         assert att.uncertain_spend_usd > 0.0
         assert remaining == pytest.approx(5.0 - used, abs=1e-6)

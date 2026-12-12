@@ -6,16 +6,13 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import duckdb
 from pydantic import BaseModel, ConfigDict
 
-from semanticops.domain.hashing import (
-    compute_input_revision,
-    estimate_worst_case_record_cost_usd,
-)
+from semanticops.domain.hashing import estimate_worst_case_record_cost_usd
 from semanticops.domain.models import (
     CostBoundViolationError,
     DeletionSemantics,
@@ -31,7 +28,7 @@ from semanticops.domain.models import (
 from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
 from semanticops.inference.fake import InferenceResult
 from semanticops.persistence import duckdb_dp, sqlite_cp
-from semanticops.persistence.duckdb_dp import SourceRow, WriteSummary
+from semanticops.persistence.duckdb_dp import WriteSummary
 
 
 class ResolvedRelease(BaseModel):
@@ -102,41 +99,6 @@ class ProductionBatchResult:
     stopped_by_cap: bool
 
 
-@dataclass
-class ProductionRunGuard:
-    """Data-plane-only run ID & pre-call spend cap guard for production pipelines."""
-
-    dp_conn: duckdb.DuckDBPyConnection
-    release: ResolvedRelease
-    run_id: str
-    spend_date: str
-    remaining_budget_usd: float
-    recorded_spend_usd: float = 0.0
-    stopped_by_cap: bool = False
-    _finished: bool = field(default=False, repr=False)
-
-    def can_afford(self, estimated_cost_usd: float) -> bool:
-        """Check standing production cost cap BEFORE invoking inference."""
-        if estimated_cost_usd <= self.remaining_budget_usd + 1e-9:
-            return True
-        self.stopped_by_cap = True
-        return False
-
-    def record_spend(self, actual_cost_usd: float) -> None:
-        self.recorded_spend_usd = round(self.recorded_spend_usd + actual_cost_usd, 6)
-        self.remaining_budget_usd = max(0.0, self.remaining_budget_usd - actual_cost_usd)
-
-    def finish(self, status: str = "SUCCEEDED") -> None:
-        if not self._finished:
-            duckdb_dp.finish_production_run(
-                self.dp_conn,
-                run_id=self.run_id,
-                recorded_spend_usd=self.recorded_spend_usd,
-                status=status,
-            )
-            self._finished = True
-
-
 def resolve_published_release(
     dp_conn: duckdb.DuckDBPyConnection, transformation_id: str
 ) -> ResolvedRelease:
@@ -179,83 +141,6 @@ def pending_records_from_view(
     ]
 
 
-def records_missing_results(
-    dp_conn: duckdb.DuckDBPyConnection,
-    source_rows: Iterable[SourceRow | dict[str, Any]],
-    release: ResolvedRelease,
-) -> list[PendingRecord]:
-    """Compute canonical v1 input_revision and skip records with results or exhausted retries."""
-    committed = duckdb_dp.get_committed_result_keys(
-        dp_conn, release.transformation_id, release.release_id
-    )
-    exhausted = duckdb_dp.get_exhausted_failure_keys(
-        dp_conn, release.transformation_id, release.release_id, release.max_result_retries
-    )
-    pending: list[PendingRecord] = []
-    for row in source_rows:
-        if isinstance(row, SourceRow):
-            record_id = row.record_id
-            payload = row.payload
-        else:
-            record_id = str(row[release.source_record_id])
-            payload = {f.name: row.get(f.name) for f in release.input_fields}
-        rev = compute_input_revision(payload, release.input_fields)
-        key = (record_id, rev)
-        if key in committed or key in exhausted:
-            continue
-        pending.append(PendingRecord(record_id=record_id, input_revision=rev, payload=payload))
-    return pending
-
-
-def begin_production_run(
-    dp_conn: duckdb.DuckDBPyConnection,
-    release: ResolvedRelease,
-    *,
-    spend_date: str | None = None,
-) -> ProductionRunGuard:
-    """Create a tracked data-plane production run and enforce standing spend caps."""
-    day = spend_date or utc_now().strftime("%Y-%m-%d")
-    daily_used = duckdb_dp.get_daily_production_spend_dp(dp_conn, release.transformation_id, day)
-    policy = release.production_execution_policy
-    remaining = min(policy.max_cost_per_run, max(0.0, policy.max_daily_cost - daily_used))
-    run_id = f"prod_{uuid.uuid4().hex[:12]}"
-    duckdb_dp.create_production_run(
-        dp_conn,
-        run_id=run_id,
-        transformation_id=release.transformation_id,
-        release_id=release.release_id,
-        spend_date=day,
-    )
-    return ProductionRunGuard(
-        dp_conn=dp_conn,
-        release=release,
-        run_id=run_id,
-        spend_date=day,
-        remaining_budget_usd=remaining,
-    )
-
-
-def estimate_record_cost_usd(
-    payload: dict[str, Any],
-    prompt_text: str,
-    inference_config: InferenceConfig | None = None,
-    max_cost_per_token_usd: float = 0.00001,
-    *,
-    per_request_overhead_tokens: int = 16,
-    bound_safety_multiplier: float = 1.0,
-) -> float:
-    """Conservative per-record cost estimate in ceiling micro-USD."""
-    cfg = inference_config or InferenceConfig(model_endpoint="local-rule-classifier-v1")
-    return estimate_worst_case_record_cost_usd(
-        payload,
-        prompt_text,
-        cfg,
-        max_cost_per_token_usd,
-        per_request_overhead_tokens=per_request_overhead_tokens,
-        bound_safety_multiplier=bound_safety_multiplier,
-    )
-
-
 def write_results(
     dp_conn: duckdb.DuckDBPyConnection,
     outcomes: Sequence[InferenceOutcome],
@@ -285,7 +170,27 @@ def run_production_batch(
 ) -> ProductionBatchResult:
     """Library-owned chunked production convergence with atomic worst-case cap enforcement."""
     release = resolve_published_release(dp_conn, transformation_id)
-    day = spend_date or utc_now().strftime("%Y-%m-%d")
+    return run_production_records(
+        dp_conn,
+        release,
+        pending_records_from_view(dp_conn, release),
+        classify_fn=classify_fn,
+        chunk_size=chunk_size,
+        spend_date=spend_date,
+    )
+
+
+def run_production_records(
+    dp_conn: duckdb.DuckDBPyConnection,
+    release: ResolvedRelease,
+    pending: Sequence[PendingRecord],
+    *,
+    classify_fn: Callable[[dict[str, Any], ResolvedRelease], InferenceResult],
+    chunk_size: int = 5,
+    spend_date: str | None = None,
+) -> ProductionBatchResult:
+    """Charge convergence and rollback to the selected release's frozen production policy."""
+    day = spend_date or utc_now().date().isoformat()
     if duckdb_dp.has_production_cost_bound_violation(
         dp_conn,
         transformation_id=release.transformation_id,
@@ -296,7 +201,6 @@ def run_production_batch(
             f"Cost-bound violation recorded for {release.transformation_id} "
             f"release {release.release_id} on {day}; further inference blocked"
         )
-    pending = pending_records_from_view(dp_conn, release)
     run_id = f"prod_{uuid.uuid4().hex[:12]}"
     duckdb_dp.create_production_run(
         dp_conn,
@@ -342,7 +246,7 @@ def run_production_batch(
             settle=settle_chunk,
             allow_single=True,
         )
-        status = "SUCCEEDED"
+        status = "BUDGET_EXHAUSTED" if result.stopped_by_cap else "SUCCEEDED"
         return result
     finally:
         duckdb_dp.finish_production_run(dp_conn, run_id=run_id, status=status)
@@ -425,17 +329,13 @@ def run_chunks(  # noqa: PLR0913
 __all__ = [
     "PendingRecord",
     "ProductionBatchResult",
-    "ProductionRunGuard",
     "ResolvedRelease",
     "WriteSummary",
-    "begin_production_run",
-    "compute_input_revision",
-    "estimate_record_cost_usd",
     "pending_records_from_view",
-    "records_missing_results",
     "resolve_plan_release",
     "resolve_published_release",
     "run_chunks",
     "run_production_batch",
+    "run_production_records",
     "write_results",
 ]

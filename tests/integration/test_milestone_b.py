@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
 
@@ -90,6 +90,40 @@ def _bootstrap_gen1(
     pub1 = svc.publish_attempt(ids["carol"], attempt_id=att1.attempt_id)
     assert_invariants(svc.cp_conn, svc.dp_conn, contract)
     return svc, contract, {"m1": m1, "p1": p1, "pub1": pub1, "ids": ids, "cfg": cfg}
+
+
+@pytest.mark.parametrize("cap", ["max_cost_per_run", "max_daily_cost"])
+def test_rollback_cannot_publish_past_spend_cap(tmp_path: Path, cap: str) -> None:
+    limits = {"max_cost_per_run": 5.0, "max_daily_cost": 20.0, cap: 0.000001}
+    svc, contract, _ = _bootstrap_gen1(
+        tmp_path,
+        contract_overrides={"production_execution_policy": ProductionExecutionPolicy(**limits)},
+    )
+    try:
+        tid = contract.transformation_id
+        release = resolve_published_release(svc.dp_conn, tid)
+        duckdb_dp.update_source_conversation(
+            svc.dp_conn, conversation_id="conv_001", language="en", text="Changed"
+        )
+        classify = Mock(side_effect=AssertionError("Inference without a reservation"))
+        with pytest.raises(ValidationPolicyError, match="cap"):
+            svc.rollback_to_release(
+                local_identities()["bob"],
+                transformation_id=tid,
+                target_release_id=release.release_id,
+                expected_generation=1,
+                reason="cap test",
+                classify_fn=classify,
+            )
+        classify.assert_not_called()
+        assert duckdb_dp.get_current_generation(svc.dp_conn, tid) == 1
+        assert (
+            duckdb_dp.get_daily_production_spend_dp(svc.dp_conn, tid, utc_now().date().isoformat())
+            == 0
+        )
+        assert len(pending_records_from_view(svc.dp_conn, release)) == 1
+    finally:
+        svc.close()
 
 
 def test_unauthorised_operations_and_self_approval_and_stakeholder_isolation(

@@ -639,76 +639,98 @@ class SemanticOpsService:
         evidence_id: str,
         reason: str,
     ) -> tuple[Authorisation, ExecutionIntent]:
-        """Approve a submitted manifest, enforce non-self-approval, and emit execution intent."""
-        manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
-        contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest.transformation_id)
+        """Atomically approve a submitted manifest, enforce non-self-approval, and emit intent."""
+        manifest_pre = sqlite_cp.get_manifest(self.cp_conn, release_id)
+        contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest_pre.transformation_id)
         _require_role(actor, set(contract.approval_policy.required_roles), "approve_manifest")
 
-        if manifest.state != ManifestState.SUBMITTED:
-            raise StateTransitionError(
-                f"Cannot approve manifest {release_id} in state {manifest.state.value}"
-            )
-        if contract.approval_policy.forbid_self_approval and actor.user_id == manifest.submitted_by:
-            raise AuthorizationError(
-                f"Self-approval forbidden by contract: {actor.user_id} submitted {release_id}"
-            )
-
-        evidence = sqlite_cp.get_latest_acceptance_evidence(self.cp_conn, release_id)
-        if evidence is None or evidence.evidence_id != evidence_id:
-            raise ValidationPolicyError(
-                f"Acceptance evidence {evidence_id} not bound to {release_id}"
-            )
-        if not evidence.gate_passed:
-            raise ValidationPolicyError("Cannot approve manifest with failing acceptance gates")
-
-        plan = sqlite_cp.get_execution_plan(self.cp_conn, plan_id)
-        if plan.release_id != release_id:
-            raise ValidationPolicyError("ExecutionPlan does not match release_id")
-        current_gen = duckdb_dp.get_current_generation(self.dp_conn, manifest.transformation_id)
-        if plan.expected_publication_generation != current_gen:
-            raise StateTransitionError(
-                f"Stale plan expected generation {plan.expected_publication_generation}, "
-                f"current is {current_gen}"
-            )
-
-        sqlite_cp.update_manifest_state(
-            self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.APPROVED
-        )
-        auth = Authorisation(
-            authorisation_id=f"auth_{uuid.uuid4().hex[:12]}",
-            transformation_id=contract.transformation_id,
-            kind=AuthorisationKind.PUBLISH_NEW_RELEASE,
-            actor_id=actor.user_id,
-            actor_email=actor.email,
-            reason=reason,
-            release_id=release_id,
-            acceptance_evidence_id=evidence_id,
-            execution_plan_id=plan_id,
-            expected_generation=plan.expected_publication_generation,
-            created_at=utc_now(),
-        )
-        sqlite_cp.save_authorisation(self.cp_conn, auth)
-
+        # Read data-plane generation before acquiring the SQLite write lock.
+        current_gen = duckdb_dp.get_current_generation(self.dp_conn, manifest_pre.transformation_id)
         token = f"mat_{plan_id}_{release_id}"[:64]
-        exec_intent = ExecutionIntent(
-            intent_id=f"xint_{uuid.uuid4().hex[:12]}",
-            transformation_id=contract.transformation_id,
-            execution_plan_id=plan_id,
-            release_id=release_id,
-            authorisation_id=auth.authorisation_id,
-            idempotency_token=token,
-            status="PENDING",
-            created_by=actor.user_id,
-            created_at=utc_now(),
-        )
-        sqlite_cp.create_execution_intent(self.cp_conn, exec_intent)
-        self._audit(
-            transformation_id=contract.transformation_id,
-            event_type="MANIFEST_APPROVED",
-            actor=actor,
-            object_id=release_id,
-            details={"authorisation_id": auth.authorisation_id, "intent_id": exec_intent.intent_id},
-        )
+
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
+            existing_auth = sqlite_cp.get_authorisation_for_plan(self.cp_conn, plan_id)
+            if (
+                manifest.state == ManifestState.APPROVED
+                and existing_auth is not None
+                and existing_auth.actor_id == actor.user_id
+                and existing_auth.release_id == release_id
+                and existing_auth.acceptance_evidence_id == evidence_id
+            ):
+                existing_intent = sqlite_cp.get_execution_intent_by_token(self.cp_conn, token)
+                if existing_intent is not None:
+                    return existing_auth, existing_intent
+
+            if manifest.state != ManifestState.SUBMITTED:
+                raise StateTransitionError(
+                    f"Cannot approve manifest {release_id} in state {manifest.state.value}"
+                )
+            if (
+                contract.approval_policy.forbid_self_approval
+                and actor.user_id == manifest.submitted_by
+            ):
+                raise AuthorizationError(
+                    f"Self-approval forbidden by contract: {actor.user_id} submitted {release_id}"
+                )
+
+            evidence = sqlite_cp.get_latest_acceptance_evidence(self.cp_conn, release_id)
+            if evidence is None or evidence.evidence_id != evidence_id:
+                raise ValidationPolicyError(
+                    f"Acceptance evidence {evidence_id} not bound to {release_id}"
+                )
+            if not evidence.gate_passed:
+                raise ValidationPolicyError("Cannot approve manifest with failing acceptance gates")
+
+            plan = sqlite_cp.get_execution_plan(self.cp_conn, plan_id)
+            if plan.release_id != release_id:
+                raise ValidationPolicyError("ExecutionPlan does not match release_id")
+            if plan.expected_publication_generation != current_gen:
+                raise StateTransitionError(
+                    f"Stale plan expected generation {plan.expected_publication_generation}, "
+                    f"current is {current_gen}"
+                )
+
+            sqlite_cp.update_manifest_state(
+                self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.APPROVED
+            )
+            auth = Authorisation(
+                authorisation_id=f"auth_{uuid.uuid4().hex[:12]}",
+                transformation_id=contract.transformation_id,
+                kind=AuthorisationKind.PUBLISH_NEW_RELEASE,
+                actor_id=actor.user_id,
+                actor_email=actor.email,
+                reason=reason,
+                release_id=release_id,
+                acceptance_evidence_id=evidence_id,
+                execution_plan_id=plan_id,
+                expected_generation=plan.expected_publication_generation,
+                created_at=utc_now(),
+            )
+            sqlite_cp.save_authorisation(self.cp_conn, auth)
+
+            exec_intent = ExecutionIntent(
+                intent_id=f"xint_{uuid.uuid4().hex[:12]}",
+                transformation_id=contract.transformation_id,
+                execution_plan_id=plan_id,
+                release_id=release_id,
+                authorisation_id=auth.authorisation_id,
+                idempotency_token=token,
+                status="PENDING",
+                created_by=actor.user_id,
+                created_at=utc_now(),
+            )
+            sqlite_cp.create_execution_intent(self.cp_conn, exec_intent)
+            self._audit(
+                transformation_id=contract.transformation_id,
+                event_type="MANIFEST_APPROVED",
+                actor=actor,
+                object_id=release_id,
+                details={
+                    "authorisation_id": auth.authorisation_id,
+                    "intent_id": exec_intent.intent_id,
+                },
+            )
         return auth, exec_intent
 
     def reject_manifest(
@@ -717,16 +739,17 @@ class SemanticOpsService:
         manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
         contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest.transformation_id)
         _require_role(actor, set(contract.approval_policy.required_roles), "reject_manifest")
-        sqlite_cp.update_manifest_state(
-            self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.REJECTED
-        )
-        self._audit(
-            transformation_id=contract.transformation_id,
-            event_type="MANIFEST_REJECTED",
-            actor=actor,
-            object_id=release_id,
-            details={"reason": reason},
-        )
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            sqlite_cp.update_manifest_state(
+                self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.REJECTED
+            )
+            self._audit(
+                transformation_id=contract.transformation_id,
+                event_type="MANIFEST_REJECTED",
+                actor=actor,
+                object_id=release_id,
+                details={"reason": reason},
+            )
         return sqlite_cp.get_manifest(self.cp_conn, release_id)
 
     def withdraw_manifest(
@@ -734,16 +757,17 @@ class SemanticOpsService:
     ) -> TransformationManifest:
         _require_role(actor, {Role.STAKEHOLDER, Role.OPERATOR}, "withdraw_manifest")
         manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
-        sqlite_cp.update_manifest_state(
-            self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.WITHDRAWN
-        )
-        self._audit(
-            transformation_id=manifest.transformation_id,
-            event_type="MANIFEST_WITHDRAWN",
-            actor=actor,
-            object_id=release_id,
-            details={"reason": reason},
-        )
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            sqlite_cp.update_manifest_state(
+                self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.WITHDRAWN
+            )
+            self._audit(
+                transformation_id=manifest.transformation_id,
+                event_type="MANIFEST_WITHDRAWN",
+                actor=actor,
+                object_id=release_id,
+                details={"reason": reason},
+            )
         return sqlite_cp.get_manifest(self.cp_conn, release_id)
 
     def authorise_budget_extension(
@@ -770,60 +794,62 @@ class SemanticOpsService:
             budget_amount_usd=additional_budget_usd,
             created_at=utc_now(),
         )
-        sqlite_cp.save_authorisation(self.cp_conn, auth)
-        self._audit(
-            transformation_id=plan.transformation_id,
-            event_type="BUDGET_EXTENSION_AUTHORISED",
-            actor=actor,
-            object_id=plan_id,
-            details={"additional_budget_usd": additional_budget_usd},
-        )
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            sqlite_cp.save_authorisation(self.cp_conn, auth)
+            self._audit(
+                transformation_id=plan.transformation_id,
+                event_type="BUDGET_EXTENSION_AUTHORISED",
+                actor=actor,
+                object_id=plan_id,
+                details={"additional_budget_usd": additional_budget_usd},
+            )
         return auth
 
     def retry_materialisation(
         self, actor: ActorContext, *, plan_id: str, reason: str
     ) -> ExecutionIntent:
         _require_role(actor, {Role.OPERATOR, Role.EXECUTION}, "retry_materialisation")
-        plan = sqlite_cp.get_execution_plan(self.cp_conn, plan_id)
-        manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
-        if manifest.state != ManifestState.APPROVED:
-            raise StateTransitionError(f"Manifest {plan.release_id} is not APPROVED")
-        existing_auth = sqlite_cp.get_authorisation_for_plan(self.cp_conn, plan_id)
-        if existing_auth is None:
-            raise StateTransitionError(f"Missing approval authorisation for plan {plan_id}")
+        with sqlite_cp.transaction(self.cp_conn, immediate=True):
+            plan = sqlite_cp.get_execution_plan(self.cp_conn, plan_id)
+            manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
+            if manifest.state != ManifestState.APPROVED:
+                raise StateTransitionError(f"Manifest {plan.release_id} is not APPROVED")
+            existing_auth = sqlite_cp.get_authorisation_for_plan(self.cp_conn, plan_id)
+            if existing_auth is None:
+                raise StateTransitionError(f"Missing approval authorisation for plan {plan_id}")
 
-        retry_auth = Authorisation(
-            authorisation_id=f"auth_{uuid.uuid4().hex[:12]}",
-            transformation_id=plan.transformation_id,
-            kind=AuthorisationKind.RETRY_MATERIALISATION,
-            actor_id=actor.user_id,
-            actor_email=actor.email,
-            reason=reason,
-            release_id=plan.release_id,
-            execution_plan_id=plan_id,
-            expected_generation=existing_auth.expected_generation,
-            created_at=utc_now(),
-        )
-        sqlite_cp.save_authorisation(self.cp_conn, retry_auth)
-        intent = ExecutionIntent(
-            intent_id=f"xint_{uuid.uuid4().hex[:12]}",
-            transformation_id=plan.transformation_id,
-            execution_plan_id=plan_id,
-            release_id=plan.release_id,
-            authorisation_id=existing_auth.authorisation_id,
-            idempotency_token=f"ret_{plan_id}_{uuid.uuid4().hex[:10]}"[:64],
-            status="PENDING",
-            created_by=actor.user_id,
-            created_at=utc_now(),
-        )
-        sqlite_cp.create_execution_intent(self.cp_conn, intent)
-        self._audit(
-            transformation_id=plan.transformation_id,
-            event_type="MATERIALISATION_RETRY_QUEUED",
-            actor=actor,
-            object_id=intent.intent_id,
-            details={"plan_id": plan_id, "reason": reason},
-        )
+            retry_auth = Authorisation(
+                authorisation_id=f"auth_{uuid.uuid4().hex[:12]}",
+                transformation_id=plan.transformation_id,
+                kind=AuthorisationKind.RETRY_MATERIALISATION,
+                actor_id=actor.user_id,
+                actor_email=actor.email,
+                reason=reason,
+                release_id=plan.release_id,
+                execution_plan_id=plan_id,
+                expected_generation=existing_auth.expected_generation,
+                created_at=utc_now(),
+            )
+            sqlite_cp.save_authorisation(self.cp_conn, retry_auth)
+            intent = ExecutionIntent(
+                intent_id=f"xint_{uuid.uuid4().hex[:12]}",
+                transformation_id=plan.transformation_id,
+                execution_plan_id=plan_id,
+                release_id=plan.release_id,
+                authorisation_id=existing_auth.authorisation_id,
+                idempotency_token=f"ret_{plan_id}_{uuid.uuid4().hex[:10]}"[:64],
+                status="PENDING",
+                created_by=actor.user_id,
+                created_at=utc_now(),
+            )
+            sqlite_cp.create_execution_intent(self.cp_conn, intent)
+            self._audit(
+                transformation_id=plan.transformation_id,
+                event_type="MATERIALISATION_RETRY_QUEUED",
+                actor=actor,
+                object_id=intent.intent_id,
+                details={"plan_id": plan_id, "reason": reason},
+            )
         return intent
 
     def run_materialisation_for_intent(

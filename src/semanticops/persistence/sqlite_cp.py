@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from semanticops.domain.models import (
     InferenceConfig,
     ManifestState,
     PublicationIntent,
+    StateTransitionError,
     TransformationContract,
     TransformationManifest,
     ValidationPolicyError,
@@ -37,6 +40,22 @@ def connect_cp(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection, *, immediate: bool = False) -> Iterator[None]:
+    """Run SQLite operations atomically, joining an active transaction if present."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def init_cp_schema(conn: sqlite3.Connection) -> None:
@@ -147,6 +166,10 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL
         );
 
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_publish_auth_per_plan
+            ON authorisations(execution_plan_id)
+            WHERE kind = 'PUBLISH_NEW_RELEASE' AND execution_plan_id IS NOT NULL;
+
         CREATE TABLE IF NOT EXISTS execution_intents (
             intent_id TEXT PRIMARY KEY,
             transformation_id TEXT NOT NULL,
@@ -224,8 +247,7 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
 
 
 def save_contract(conn: sqlite3.Connection, contract: TransformationContract) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO contracts(transformation_id, contract_version, contract_json, created_at)
@@ -239,10 +261,6 @@ def save_contract(conn: sqlite3.Connection, contract: TransformationContract) ->
                 utc_now().isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_latest_contract(conn: sqlite3.Connection, transformation_id: str) -> TransformationContract:
@@ -260,8 +278,7 @@ def get_latest_contract(conn: sqlite3.Connection, transformation_id: str) -> Tra
 
 
 def save_draft(conn: sqlite3.Connection, draft: Draft) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO drafts(
@@ -285,10 +302,6 @@ def save_draft(conn: sqlite3.Connection, draft: Draft) -> None:
                 draft.updated_at.isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_draft(conn: sqlite3.Connection, draft_id: str) -> Draft:
@@ -340,8 +353,7 @@ def list_drafts(conn: sqlite3.Connection, transformation_id: str) -> list[Draft]
 
 
 def save_evaluation_run(conn: sqlite3.Connection, run: EvaluationRun) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO evaluation_runs(
@@ -364,10 +376,6 @@ def save_evaluation_run(conn: sqlite3.Connection, run: EvaluationRun) -> None:
                 run.created_at.isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def list_evaluation_runs(conn: sqlite3.Connection, draft_id: str) -> list[EvaluationRun]:
@@ -400,8 +408,7 @@ def list_evaluation_runs(conn: sqlite3.Connection, draft_id: str) -> list[Evalua
 
 
 def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO manifests(
@@ -429,10 +436,6 @@ def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) 
                 manifest.state.value,
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_manifest(conn: sqlite3.Connection, release_id: str) -> TransformationManifest:
@@ -471,20 +474,15 @@ def update_manifest_state(
     expected_state: ManifestState,
     new_state: ManifestState,
 ) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         cur = conn.execute(
             "UPDATE manifests SET state = ? WHERE release_id = ? AND state = ?",
             (new_state.value, release_id, expected_state.value),
         )
         if cur.rowcount != 1:
-            raise ValueError(
+            raise StateTransitionError(
                 f"Manifest {release_id} state transition {expected_state} -> {new_state} failed"
             )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def count_recent_acceptance_runs(
@@ -511,8 +509,7 @@ def save_acceptance_evidence(
     evidence: AcceptanceEvidence,
     details: list[AcceptanceFailureDetail],
 ) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO acceptance_evidence(
@@ -549,10 +546,6 @@ def save_acceptance_evidence(
                     detail.error_code,
                 ),
             )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_latest_acceptance_evidence(
@@ -608,8 +601,7 @@ def get_acceptance_details_raw(
 
 
 def save_execution_plan(conn: sqlite3.Connection, plan: ExecutionPlan) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO execution_plans(
@@ -631,10 +623,6 @@ def save_execution_plan(conn: sqlite3.Connection, plan: ExecutionPlan) -> None:
                 plan.created_at.isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_execution_plan(conn: sqlite3.Connection, plan_id: str) -> ExecutionPlan:
@@ -691,8 +679,7 @@ def get_plan_for_release(conn: sqlite3.Connection, release_id: str) -> Execution
 
 
 def save_authorisation(conn: sqlite3.Connection, auth: Authorisation) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO authorisations(
@@ -716,10 +703,6 @@ def save_authorisation(conn: sqlite3.Connection, auth: Authorisation) -> None:
                 auth.created_at.isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_authorisation_for_plan(
@@ -755,8 +738,7 @@ def get_authorisation_for_plan(
 
 
 def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO execution_intents(
@@ -776,10 +758,6 @@ def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -
                 intent.created_at.isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_execution_intent(conn: sqlite3.Connection, intent_id: str) -> ExecutionIntent:
@@ -793,6 +771,32 @@ def get_execution_intent(conn: sqlite3.Connection, intent_id: str) -> ExecutionI
     ).fetchone()
     if row is None:
         raise KeyError(f"ExecutionIntent not found: {intent_id}")
+    return ExecutionIntent(
+        intent_id=row[0],
+        transformation_id=row[1],
+        execution_plan_id=row[2],
+        release_id=row[3],
+        authorisation_id=row[4],
+        idempotency_token=row[5],
+        status=row[6],
+        created_by=row[7],
+        created_at=datetime.fromisoformat(row[8]),
+    )
+
+
+def get_execution_intent_by_token(
+    conn: sqlite3.Connection, idempotency_token: str
+) -> ExecutionIntent | None:
+    row = conn.execute(
+        """
+        SELECT intent_id, transformation_id, execution_plan_id, release_id,
+               authorisation_id, idempotency_token, status, created_by, created_at
+        FROM execution_intents WHERE idempotency_token = ?
+        """,
+        (idempotency_token,),
+    ).fetchone()
+    if row is None:
+        return None
     return ExecutionIntent(
         intent_id=row[0],
         transformation_id=row[1],
@@ -835,16 +839,11 @@ def list_execution_intents(
 
 
 def update_execution_intent_status(conn: sqlite3.Connection, intent_id: str, status: str) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             "UPDATE execution_intents SET status = ? WHERE intent_id = ?",
             (status, intent_id),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def create_attempt_and_reserve_budget(
@@ -853,8 +852,7 @@ def create_attempt_and_reserve_budget(
     reserve_usd: float,
 ) -> tuple[bool, float]:
     """Atomically verify remaining cumulative plan budget and reserve for attempt."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+    with transaction(conn, immediate=True):
         plan_row = conn.execute(
             "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
             (attempt.execution_plan_id,),
@@ -898,7 +896,6 @@ def create_attempt_and_reserve_budget(
                 }
             )
             _insert_attempt_row(conn, exhausted)
-            conn.execute("COMMIT")
             return False, remaining
 
         running = attempt.model_copy(
@@ -909,11 +906,7 @@ def create_attempt_and_reserve_budget(
             }
         )
         _insert_attempt_row(conn, running)
-        conn.execute("COMMIT")
         return True, remaining - reserve_usd
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def _insert_attempt_row(conn: sqlite3.Connection, attempt: ExecutionAttempt) -> None:
@@ -952,8 +945,7 @@ def finalize_execution_attempt(
     error_message: str | None = None,
 ) -> None:
     """Release reserved budget and record actual spend in one transaction."""
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             UPDATE execution_attempts
@@ -972,10 +964,6 @@ def finalize_execution_attempt(
                 attempt_id,
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def reserve_additional_chunk_budget(
@@ -986,8 +974,7 @@ def reserve_additional_chunk_budget(
     chunk_reserve_usd: float,
 ) -> tuple[bool, float]:
     """Atomically reserve budget for the next chunk against cumulative plan budget."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+    with transaction(conn, immediate=True):
         plan_row = conn.execute(
             "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
             (execution_plan_id,),
@@ -1018,7 +1005,6 @@ def reserve_additional_chunk_budget(
         already_used = float(used_row[0])
         remaining = total_budget - already_used
         if chunk_reserve_usd > remaining + 1e-9:
-            conn.execute("COMMIT")
             return False, remaining
 
         conn.execute(
@@ -1029,11 +1015,7 @@ def reserve_additional_chunk_budget(
             """,
             (chunk_reserve_usd, attempt_id),
         )
-        conn.execute("COMMIT")
         return True, remaining - chunk_reserve_usd
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def settle_chunk_budget(
@@ -1048,8 +1030,7 @@ def settle_chunk_budget(
     Records actual spend and clears the chunk reservation even if actual spend
     exceeds the reservation, then raises ValidationPolicyError to halt execution.
     """
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+    with transaction(conn, immediate=True):
         conn.execute(
             """
             UPDATE execution_attempts
@@ -1059,10 +1040,6 @@ def settle_chunk_budget(
             """,
             (released_reserve_usd, actual_chunk_spend_usd, attempt_id),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
     if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
         raise ValidationPolicyError(
             f"Actual chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
@@ -1150,8 +1127,7 @@ def get_latest_attempt_for_plan(
 
 
 def create_publication_intent(conn: sqlite3.Connection, intent: PublicationIntent) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO publication_intents(
@@ -1175,17 +1151,12 @@ def create_publication_intent(conn: sqlite3.Connection, intent: PublicationInten
                 intent.reconciled_at.isoformat() if intent.reconciled_at else None,
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def update_publication_intent_status(
     conn: sqlite3.Connection, publication_id: str, status: str
 ) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             UPDATE publication_intents
@@ -1194,10 +1165,6 @@ def update_publication_intent_status(
             """,
             (status, utc_now().isoformat(), publication_id),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_publication_intent(conn: sqlite3.Connection, publication_id: str) -> PublicationIntent:
@@ -1248,8 +1215,7 @@ def record_production_spend(
     spend_date: str,
     amount_usd: float,
 ) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO production_spend_ledger(
@@ -1258,15 +1224,10 @@ def record_production_spend(
             """,
             (spend_id, transformation_id, spend_date, amount_usd, utc_now().isoformat()),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def record_audit_event(conn: sqlite3.Connection, event: AuditEvent) -> None:
-    conn.execute("BEGIN")
-    try:
+    with transaction(conn):
         conn.execute(
             """
             INSERT INTO audit_events(
@@ -1286,10 +1247,6 @@ def record_audit_event(conn: sqlite3.Connection, event: AuditEvent) -> None:
                 event.created_at.isoformat(),
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def list_audit_events(conn: sqlite3.Connection, transformation_id: str) -> list[AuditEvent]:

@@ -6,7 +6,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from functools import partial
@@ -29,91 +29,40 @@ from semanticops.domain.models import (
     AttemptState,
     CostBoundViolationError,
     ExecutionAttempt,
-    ExecutionIntent,
-    InferenceConfig,
     ManifestState,
     StaleOwnershipError,
     StateTransitionError,
-    TransformationContract,
     ValidationPolicyError,
-    local_identities,
     utc_now,
 )
-from semanticops.inference.fake import InferenceResult, classify_text
+from semanticops.inference.fake import InferenceResult
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.pipeline import run_production_batch
 from semanticops.services.worker import ExecutionWorker
-from semanticops.services.workflow import SemanticOpsService, load_eval_dataset, load_source_jsonl
+from semanticops.services.workflow import SemanticOpsService, load_eval_dataset
+from tests.support import (
+    ACTORS,
+    CONTRACT,
+    REPLY,
+    ROOT,
+    TID,
+    approved,
+    draft,
+    open_service,
+    publish,
+    workspace,
+)
 
-ROOT = Path(__file__).resolve().parents[2]
-CONTRACT = TransformationContract.from_yaml(ROOT / "contracts/customer_sentiment.yaml")
-TID = CONTRACT.transformation_id
-ACTORS = local_identities()
-CONFIG = InferenceConfig(model_endpoint=CONTRACT.allowed_models[0])
-REPLY = classify_text(text="Great", language="en", prompt_text=UPDATED_PROMPT, config=CONFIG)
 OVERPRICED = replace(REPLY, cost_usd=0.50)
 EXAMPLES = 30 if os.getenv("CI") else 5
 ACCEPTANCE_SIZE = len(load_eval_dataset(ROOT / "datasets/acceptance.jsonl"))
 CHUNK_EVENTS = Path(__file__).with_name("chunk_events.sql").read_text()
 
 
-def _open(path: Path, parent: SemanticOpsService | None = None) -> SemanticOpsService:
-    return SemanticOpsService(
-        cp_db_path=path / "cp.sqlite",
-        dp_db_path=path / "dp.duckdb",
-        datasets_dir=ROOT / "datasets",
-        dp_conn=parent.dp_conn.cursor() if parent else None,
-        owns_dp_conn=True,
-    )
-
-
-@contextmanager
-def _workspace(
-    path: Path, contract: TransformationContract = CONTRACT
-) -> Iterator[SemanticOpsService]:
-    with closing(_open(path)) as svc:
-        svc.register_contract(ACTORS["carol"], contract)
-        svc.seed_source_data(
-            ACTORS["carol"], load_source_jsonl(ROOT / "datasets/source_conversations.jsonl")[:5]
-        )
-        yield svc
-        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
-
-
 @pytest.fixture
 def svc(tmp_path: Path) -> Iterator[SemanticOpsService]:
-    with _workspace(tmp_path) as service:
+    with workspace(tmp_path) as service:
         yield service
-
-
-def _draft(svc: SemanticOpsService, prompt: str = UPDATED_PROMPT) -> str:
-    return svc.create_draft(
-        ACTORS["alice"], transformation_id=TID, prompt_text=prompt, inference_config=CONFIG
-    ).draft_id
-
-
-def _approved(svc: SemanticOpsService, budget: float = 5) -> ExecutionIntent:
-    manifest, evidence, plan = svc.submit_manifest_and_plan(
-        ACTORS["alice"], draft_id=_draft(svc), authorised_budget_usd=budget
-    )
-    _, intent = svc.approve_manifest(
-        ACTORS["bob"],
-        release_id=manifest.release_id,
-        plan_id=plan.plan_id,
-        evidence_id=evidence.evidence_id,
-        reason="reviewed",
-    )
-    return intent
-
-
-def _publish(svc: SemanticOpsService, arrivals: int = 0) -> str:
-    intent = _approved(svc)
-    assert ExecutionWorker(svc).process_once().published_generation == 1
-    for i in range(arrivals):
-        duckdb_dp.insert_late_arrival(
-            svc.dp_conn, conversation_id=f"new_{i}", language="en", text="Great"
-        )
-    return intent.release_id
 
 
 @pytest.mark.parametrize(
@@ -130,7 +79,7 @@ def test_approval_is_atomic_and_replayable(
     svc: SemanticOpsService, tmp_path: Path, fault: str
 ) -> None:
     manifest, evidence, plan = svc.submit_manifest_and_plan(
-        ACTORS["alice"], draft_id=_draft(svc), authorised_budget_usd=5
+        ACTORS["alice"], draft_id=draft(svc), authorised_budget_usd=5
     )
     approve = partial(
         SemanticOpsService.approve_manifest,
@@ -139,7 +88,7 @@ def test_approval_is_atomic_and_replayable(
         plan_id=plan.plan_id,
         evidence_id=evidence.evidence_id,
     )
-    with closing(_open(tmp_path, svc)) as writer:
+    with closing(open_service(tmp_path, svc)) as writer:
         trigger = Path(__file__).with_name("fail_approval.sql").read_text()
         writer.cp_conn.execute(trigger.format(fault=fault))
         with pytest.raises(sqlite3.IntegrityError, match="injected approval failure"):
@@ -169,7 +118,7 @@ def test_approval_is_atomic_and_replayable(
 
 def test_concurrent_approvals_have_one_winner(svc: SemanticOpsService, tmp_path: Path) -> None:
     manifest, evidence, plan = svc.submit_manifest_and_plan(
-        ACTORS["alice"], draft_id=_draft(svc), authorised_budget_usd=5
+        ACTORS["alice"], draft_id=draft(svc), authorised_budget_usd=5
     )
     reviewers = [
         ACTORS["bob"],
@@ -178,7 +127,7 @@ def test_concurrent_approvals_have_one_winner(svc: SemanticOpsService, tmp_path:
     barrier = Barrier(2, timeout=10)
 
     def approve(actor: ActorContext) -> bool:
-        with closing(_open(tmp_path, svc)) as writer:
+        with closing(open_service(tmp_path, svc)) as writer:
             barrier.wait()
             try:
                 writer.approve_manifest(
@@ -202,11 +151,11 @@ def test_concurrent_approvals_have_one_winner(svc: SemanticOpsService, tmp_path:
 def test_concurrent_submissions_share_one_rate_limit_slot(tmp_path: Path) -> None:
     limit = AcceptanceRateLimit(max_runs=1, window_hours=24)
     barrier = Barrier(2, timeout=10)
-    with _workspace(tmp_path, CONTRACT.model_copy(update={"acceptance_rate_limit": limit})) as svc:
-        drafts = [_draft(svc, prompt) for prompt in (INITIAL_PROMPT, UPDATED_PROMPT)]
+    with workspace(tmp_path, CONTRACT.model_copy(update={"acceptance_rate_limit": limit})) as svc:
+        drafts = [draft(svc, prompt) for prompt in (INITIAL_PROMPT, UPDATED_PROMPT)]
 
         def submit(draft_id: str) -> bool:
-            with closing(_open(tmp_path, svc)) as writer:
+            with closing(open_service(tmp_path, svc)) as writer:
                 barrier.wait()
                 try:
                     writer.submit_manifest_and_plan(
@@ -223,7 +172,7 @@ def test_concurrent_submissions_share_one_rate_limit_slot(tmp_path: Path) -> Non
 
 
 def test_concurrent_reservations_cannot_overspend(svc: SemanticOpsService, tmp_path: Path) -> None:
-    intent = _approved(svc, budget=0.30)
+    intent = approved(svc, budget=0.30)
     plan = intent.execution_plan_id
     attempt = ExecutionAttempt(
         attempt_id="race",
@@ -272,8 +221,8 @@ def _production_run(svc: SemanticOpsService) -> dict[str, Any]:
 def test_timeout_preserves_spend_across_chunks(
     rollback: bool, charges: list[int], receipt: int
 ) -> None:
-    with TemporaryDirectory() as folder, _workspace(Path(folder)) as svc:
-        release = _publish(svc, arrivals=8)
+    with TemporaryDirectory() as folder, workspace(Path(folder)) as svc:
+        release = publish(svc, arrivals=8)
         dp = svc.dp_conn
         provider = _timeout(charges)
         with pytest.raises(TimeoutError):
@@ -330,8 +279,8 @@ def test_timeout_preserves_spend_across_chunks(
 @given(charges=st.lists(st.integers(0, 1000), max_size=4))
 @example(charges=[590, 590, 590])
 def test_materialisation_timeout_holds_budget_until_verified(charges: list[int]) -> None:
-    with TemporaryDirectory() as folder, _workspace(Path(folder)) as svc:
-        intent = _approved(svc)
+    with TemporaryDirectory() as folder, workspace(Path(folder)) as svc:
+        intent = approved(svc)
         plan, cp = intent.execution_plan_id, svc.cp_conn
         with pytest.raises(TimeoutError):
             svc.run_materialisation_for_intent(
@@ -378,7 +327,7 @@ def test_materialisation_timeout_holds_budget_until_verified(charges: list[int])
 
 
 def test_production_overrun_blocks_further_calls_that_day(svc: SemanticOpsService) -> None:
-    _publish(svc, arrivals=3)
+    publish(svc, arrivals=3)
     provider = Mock(return_value=OVERPRICED)
     for _ in range(2):
         with pytest.raises(CostBoundViolationError):
@@ -394,7 +343,7 @@ def test_production_overrun_blocks_further_calls_that_day(svc: SemanticOpsServic
 
 
 def test_materialisation_overrun_requires_new_authorisation(svc: SemanticOpsService) -> None:
-    intent = _approved(svc, budget=0.05)
+    intent = approved(svc, budget=0.05)
     plan = intent.execution_plan_id
     run = partial(svc.run_materialisation_for_intent, ACTORS["exec"], chunk_size=2)
     retry = partial(svc.retry_materialisation, ACTORS["carol"], plan_id=plan, reason="retry")
@@ -410,15 +359,16 @@ def test_materialisation_overrun_requires_new_authorisation(svc: SemanticOpsServ
     assert blocked.authorisation_id == intent.authorisation_id
     with pytest.raises(CostBoundViolationError, match="unresolved cost-bound violation"):
         run(intent_id=blocked.intent_id)
-    svc.authorise_budget_extension(
+    extension = svc.authorise_budget_extension(
         ACTORS["bob"], plan_id=plan, additional_budget_usd=2, reason="cover overrun"
     )
+    assert extension.budget_amount_usd == 2
     assert run(intent_id=retry().intent_id).state == AttemptState.SUCCEEDED
 
 
 @pytest.mark.parametrize("table", ["results", "chunk_events"])
 def test_failed_writes_cannot_lose_spend(svc: SemanticOpsService, table: str) -> None:
-    _publish(svc, arrivals=2)
+    publish(svc, arrivals=2)
     dp = svc.dp_conn
     # A read-only view lets the real transaction reach the failing INSERT.
     sql = Path(__file__).with_name("read_only.sql").read_text()
@@ -442,12 +392,12 @@ def test_failed_writes_cannot_lose_spend(svc: SemanticOpsService, table: str) ->
 def test_failed_acceptance_io_preserves_charges_and_plan(
     svc: SemanticOpsService, operation: int
 ) -> None:
-    _publish(svc)
+    publish(svc)
     cp = svc.cp_conn
     submit = partial(
         svc.submit_manifest_and_plan,
         ACTORS["alice"],
-        draft_id=_draft(svc, INITIAL_PROMPT),
+        draft_id=draft(svc, INITIAL_PROMPT),
         authorised_budget_usd=5,
     )
 
@@ -503,11 +453,11 @@ def test_failed_acceptance_io_preserves_charges_and_plan(
 @given(charges=st.lists(st.integers(0, 1000), max_size=ACCEPTANCE_SIZE - 1))
 @example(charges=[590, 590, 590])
 def test_acceptance_timeout_retries_the_same_plan(charges: list[int]) -> None:
-    with TemporaryDirectory() as folder, _workspace(Path(folder)) as svc:
+    with TemporaryDirectory() as folder, workspace(Path(folder)) as svc:
         submit = partial(
             svc.submit_manifest_and_plan,
             ACTORS["alice"],
-            draft_id=_draft(svc),
+            draft_id=draft(svc),
             authorised_budget_usd=5,
         )
         with pytest.raises(TimeoutError):
@@ -527,7 +477,7 @@ def test_acceptance_overrun_blocks_approval(svc: SemanticOpsService) -> None:
     with pytest.raises(CostBoundViolationError, match="Acceptance inference spend"):
         svc.submit_manifest_and_plan(
             ACTORS["alice"],
-            draft_id=_draft(svc),
+            draft_id=draft(svc),
             authorised_budget_usd=5,
             classify_fn=Mock(return_value=OVERPRICED),
         )
@@ -549,7 +499,7 @@ def test_acceptance_overrun_blocks_approval(svc: SemanticOpsService) -> None:
 
 def test_acceptance_lease_blocks_duplicates_and_fences_old_owner(svc: SemanticOpsService) -> None:
     submit = partial(
-        svc.submit_manifest_and_plan, ACTORS["alice"], draft_id=_draft(svc), authorised_budget_usd=5
+        svc.submit_manifest_and_plan, ACTORS["alice"], draft_id=draft(svc), authorised_budget_usd=5
     )
     with pytest.raises(KeyboardInterrupt):
         submit(classify_fn=Mock(side_effect=[REPLY, KeyboardInterrupt]))
@@ -588,3 +538,22 @@ def test_acceptance_lease_blocks_duplicates_and_fences_old_owner(svc: SemanticOp
             expected_claim_generation=old.claim_generation,
         )
     assert submit()[1].gate_passed
+
+
+def test_concurrent_workers_claim_an_intent_once(tmp_path: Path, svc: SemanticOpsService) -> None:
+    intent = approved(svc)
+    barrier = Barrier(2)
+
+    def claim(worker_id: str) -> str | None:
+        with closing(sqlite_cp.connect_cp(tmp_path / "cp.sqlite")) as cp:
+            barrier.wait(timeout=10)
+            claimed = sqlite_cp.claim_next_execution_intent(
+                cp, worker_id=worker_id, lease_seconds=60
+            )
+            return claimed.intent_id if claimed else None
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(map(str, pool.map(claim, ["alpha", "beta"]))) == ["None", intent.intent_id]
+    claimed = sqlite_cp.get_execution_intent(svc.cp_conn, intent.intent_id)
+    assert (claimed.status, claimed.claim_generation) == ("DISPATCHED", 1)
+    assert ExecutionWorker(svc).process_once().claimed is False  # The winner holds the lease.

@@ -16,29 +16,20 @@ from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
     AcceptanceEvaluationIntent,
+    AttemptState,
     AuthorizationError,
     InferenceConfig,
     StateTransitionError,
-    TransformationContract,
-    local_identities,
+    ValidationPolicyError,
 )
-from semanticops.inference.fake import classify_text
+from semanticops.inference.fake import InferenceResult, classify_text
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
-from semanticops.services.workflow import (
-    Classifier,
-    SemanticOpsService,
-    load_eval_dataset,
-    load_source_jsonl,
-)
+from semanticops.services.workflow import Classifier, SemanticOpsService, load_eval_dataset
+from tests.support import ACTORS, CONFIG, CONTRACT, REPLY, ROOT, SOURCE
 
-ROOT = Path(__file__).resolve().parents[1]
-CONTRACT = TransformationContract.from_yaml(ROOT / "contracts/customer_sentiment.yaml")
-ACTORS = local_identities()
-CONFIG = InferenceConfig(model_endpoint=CONTRACT.allowed_models[0])
 LIMIT = CONTRACT.acceptance_rate_limit.max_runs
 ACCEPTANCE_SIZE = len(load_eval_dataset(ROOT / "datasets/acceptance.jsonl"))
-REPLY = classify_text(text="Great", language="en", prompt_text=UPDATED_PROMPT, config=CONFIG)
 
 
 class Lifecycle(RuleBasedStateMachine):
@@ -47,12 +38,12 @@ class Lifecycle(RuleBasedStateMachine):
         self.folder = TemporaryDirectory()
         self.svc = self.open_service()
         self.svc.register_contract(ACTORS["carol"], CONTRACT)
-        rows = load_source_jsonl(ROOT / "datasets/source_conversations.jsonl")[:4]
-        self.svc.seed_source_data(ACTORS["carol"], rows)
-        self.live = [row["conversation_id"] for row in rows]
+        self.svc.seed_source_data(ACTORS["carol"], SOURCE[:4])
+        self.live = [row["conversation_id"] for row in SOURCE[:4]]
         self.interrupted: AcceptanceEvaluationIntent | None = None
         self.pending: tuple[str, str, str] | None = None
-        self.queued: str | None = None
+        self.queued: tuple[str, str] | None = None
+        self.abandoned: dict[str, float] = {}
         self.published: list[str] = []
         self.submissions = 0
 
@@ -145,15 +136,38 @@ class Lifecycle(RuleBasedStateMachine):
             return
         review("bob")
         self.pending = None
-        self.queued = release
+        self.queued = release, plan
 
     @precondition(lambda self: self.queued is not None)
-    @rule(size=st.integers(1, 5))
-    def run_worker(self, size: int) -> None:
+    @rule(size=st.integers(1, 5), erase_at=st.one_of(st.none(), st.integers(0, 3)))
+    def run_worker(self, size: int, erase_at: int | None) -> None:
         assert self.queued
-        result = ExecutionWorker(self.svc).process_once(chunk_size=size)
+        calls: list[str] = []
+
+        def erase_mid_run(
+            text: str, language: str, prompt_text: str, config: InferenceConfig
+        ) -> InferenceResult:
+            if len(calls) == erase_at and self.live:
+                calls.append(self.live.pop())
+                duckdb_dp.erase_source_conversation(self.svc.dp_conn, conversation_id=calls[-1])
+            else:
+                calls.append("")
+            return classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+
+        result = ExecutionWorker(self.svc).process_once(chunk_size=size, classify_fn=erase_mid_run)
         assert result.published_generation == len(self.published) + 1, result
-        self.published.append(self.queued)
+        for erased in filter(None, calls):
+            for table in ("results", "result_failures"):
+                ids = self.svc.dp_conn.table(table).project("input_record_id").fetchall()
+                assert (erased,) not in ids, f"{erased} written to {table} after erasure"
+        for attempt_id, held in self.abandoned.items():
+            attempt = sqlite_cp.get_execution_attempt(self.svc.cp_conn, attempt_id)
+            assert attempt.state == AttemptState.FAILED and attempt.reserved_budget_usd == 0
+            assert attempt.uncertain_spend_usd == pytest.approx(held)
+        self.abandoned.clear()
+        self.published.append(self.queued[0])
         self.queued = None
         if self.pending:
             release, plan, _ = self.pending
@@ -173,6 +187,27 @@ class Lifecycle(RuleBasedStateMachine):
             replies = [REPLY] * min(after, len(self.live) - 1)
             worker.process_once(classify_fn=Mock(side_effect=[*replies, SystemExit]))
         self.restart()
+        assert self.queued
+        attempt = sqlite_cp.get_latest_attempt_for_plan(self.svc.cp_conn, self.queued[1])
+        assert attempt and attempt.state == AttemptState.RUNNING
+        assert attempt.reserved_budget_usd > 0
+        self.abandoned[attempt.attempt_id] = attempt.reserved_budget_usd
+
+    @precondition(lambda self: self.submissions >= LIMIT and not self.interrupted)
+    @rule()
+    def exceed_rate_limit(self) -> None:
+        before = sqlite_cp.list_manifests(self.svc.cp_conn, CONTRACT.transformation_id)
+        extra = self.svc.create_draft(
+            ACTORS["alice"],
+            transformation_id=CONTRACT.transformation_id,
+            prompt_text=f"{UPDATED_PROMPT}\n# over the limit",
+            inference_config=CONFIG,
+        )
+        with pytest.raises(ValidationPolicyError, match="Acceptance rate limit"):
+            self.svc.submit_manifest_and_plan(
+                ACTORS["alice"], draft_id=extra.draft_id, authorised_budget_usd=5
+            )
+        assert sqlite_cp.list_manifests(self.svc.cp_conn, CONTRACT.transformation_id) == before
 
     @rule()
     def restart(self) -> None:

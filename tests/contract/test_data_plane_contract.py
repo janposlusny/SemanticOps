@@ -191,3 +191,28 @@ def test_dp_contract_production_overrun_records_actual_spend(tmp_path: Path) -> 
     assert run_info["reserved_budget_usd"] == pytest.approx(0.0)
     assert run_info["status"] == "FAILED"
     dp.close()
+
+
+def test_dp_contract_soft_deleted_rows_are_never_written(tmp_path: Path) -> None:
+    dp = duckdb_dp.connect_dp(tmp_path / "soft.duckdb")
+    duckdb_dp.init_dp_schema(dp)
+    dp.execute("""
+        CREATE TABLE soft_src (
+            conversation_id VARCHAR, language VARCHAR, text VARCHAR, is_deleted BOOLEAN
+        )
+    """)
+    dp.execute("INSERT INTO soft_src VALUES ('c1', 'en', 'Great!', TRUE)")
+    summary = duckdb_dp.write_results_batch(
+        dp,
+        transformation_id="t1",
+        source_table="soft_src",
+        source_record_id="conversation_id",
+        deletion_semantics=DeletionSemantics(
+            mode="soft_delete", column="is_deleted", active_when="is_false"
+        ),
+        release_id="rel_1",
+        outcomes=[InferenceOutcome(input_record_id="c1", input_revision="rev1", output=None)],
+        execution_attempt_id="att_1",
+    )
+    assert (summary.skipped_erased, summary.valid_inserted) == (1, 0)
+    dp.close()

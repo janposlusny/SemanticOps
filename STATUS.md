@@ -4,8 +4,8 @@ Last reviewed 2026-12-12. [Decisions](DECISIONS.md) describe the design. This pa
 
 ## Verified locally
 
-Run `scripts/check.sh` from the checkout. The latest local run passed 60 tests, strict mypy, the
-import and size checks, Vulture, prek and both CLI demos. Coverage was 88.6% including the Streamlit
+Run `scripts/check.sh` from the checkout. The latest local run passed 48 tests, strict mypy, the
+import and size checks, Vulture, prek and both CLI demos. Coverage was 88.7% including the Streamlit
 module. The suite does not drive the UI.
 
 - The [lifecycle machine](tests/test_lifecycle.py) runs single-threaded actions against isolated
@@ -15,6 +15,11 @@ module. The suite does not drive the UI.
 - [Spend properties](tests/regression/test_confirmed_defects.py) compare the ledger with simulated
   provider receipts. A timeout on the fourth rollback call left three calls charged, one uncertain
   and publication unchanged. Separate thread races check approval, reservations and rate limits.
+- The machine also erases records during a run, crashes workers mid-materialisation and exceeds
+  the acceptance rate limit. Erased records never gain results, abandoned reserves become
+  uncertain spend and a refused submission leaves no manifest.
+- [Scenarios](tests/test_scenarios.py) cover the CLI and UI worker entry points, role checks,
+  approval against changed governance, publication faults and fencing of a stale worker.
 - The demos exercised review, materialisation, publication, retries, budget exhaustion and recovery
   after a data-plane commit. The classifier is deterministic, the conversations are synthetic,
   the actors are fixtures and DuckDB history simulates source versions.

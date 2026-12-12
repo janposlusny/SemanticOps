@@ -35,6 +35,7 @@ from semanticops.domain.models import (
     utc_now,
 )
 from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil, usd_to_micros_floor
+from semanticops.persistence.ledger import init_ledger, record_chunk
 
 
 def connect_cp(db_path: Path) -> sqlite3.Connection:
@@ -248,18 +249,6 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             finished_at TEXT
         );
 
-        CREATE TABLE IF NOT EXISTS attempt_chunk_settlements (
-            attempt_id TEXT NOT NULL REFERENCES execution_attempts(attempt_id),
-            settlement_key TEXT NOT NULL,
-            released_reserve_micros INTEGER NOT NULL CHECK (released_reserve_micros >= 0),
-            confirmed_spend_micros INTEGER NOT NULL CHECK (confirmed_spend_micros >= 0),
-            uncertain_spend_micros INTEGER NOT NULL CHECK (uncertain_spend_micros >= 0),
-            cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
-            reconciled INTEGER NOT NULL DEFAULT 0 CHECK (reconciled IN (0, 1)),
-            settled_at TEXT NOT NULL,
-            PRIMARY KEY (attempt_id, settlement_key)
-        );
-
         CREATE TABLE IF NOT EXISTS publication_intents (
             publication_id TEXT PRIMARY KEY,
             transformation_id TEXT NOT NULL,
@@ -294,6 +283,8 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    with transaction(conn, immediate=True):
+        init_ledger(conn)
 
 
 def save_contract(conn: sqlite3.Connection, contract: TransformationContract) -> None:
@@ -1437,32 +1428,6 @@ def reserve_additional_chunk_budget(
         return True, micros_to_usd(remaining_micros - chunk_micros)
 
 
-def _write_attempt_spend(
-    conn: sqlite3.Connection,
-    attempt_id: str,
-    *,
-    confirmed: int,
-    uncertain: int,
-    violation_at: str | None,
-    reserved: int | None = None,
-) -> None:
-    """Persist micro-USD balances. Reconciliation leaves active reservations intact."""
-    cur = conn.execute(
-        """
-        UPDATE execution_attempts
-        SET reserved_budget_micros = COALESCE(?, reserved_budget_micros),
-            confirmed_spend_micros = ?,
-            uncertain_spend_micros = ?,
-            cost_bound_violated = CASE WHEN ? IS NULL THEN cost_bound_violated ELSE 1 END,
-            cost_bound_violated_at = COALESCE(?, cost_bound_violated_at)
-        WHERE attempt_id = ?
-        """,
-        (reserved, confirmed, uncertain, violation_at, violation_at, attempt_id),
-    )
-    if cur.rowcount != 1:
-        raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
-
-
 def settle_chunk_budget(
     conn: sqlite3.Connection,
     *,
@@ -1474,65 +1439,18 @@ def settle_chunk_budget(
     expected_worker_id: str | None = None,
     expected_claim_generation: int | None = None,
 ) -> None:
-    """Release chunk reservation and add confirmed/uncertain spend idempotently.
-
-    Always commits confirmed + uncertain expenditure and updates reservation first,
-    then raises CostBoundViolationError if total chunk spend exceeds the reservation.
-    """
-    rel_micros = usd_to_micros_ceil(released_reserve_usd)
-    conf_micros = usd_to_micros_ceil(actual_chunk_spend_usd)
-    unc_micros = usd_to_micros_ceil(uncertain_spend_usd)
-    overrun = (conf_micros + unc_micros) > rel_micros
-    now_iso = utc_now().isoformat()
-
     with transaction(conn, immediate=True):
-        reserved, confirmed, uncertain = _attempt_budget_in_tx(
-            conn, attempt_id, expected_worker_id, expected_claim_generation
-        )
-        if settlement_key is not None:
-            existing = conn.execute(
-                """
-                SELECT cost_bound_violated, confirmed_spend_micros + uncertain_spend_micros,
-                       released_reserve_micros
-                FROM attempt_chunk_settlements
-                WHERE attempt_id = ? AND settlement_key = ?
-                """,
-                (attempt_id, settlement_key),
-            ).fetchone()
-            if existing is not None:
-                violated, spent, released = existing
-                if violated:
-                    raise CostBoundViolationError(
-                        f"Actual chunk spend ${micros_to_usd(spent):.6f} exceeded "
-                        f"worst-case reservation ${micros_to_usd(released):.6f}"
-                    )
-                return
-
-            conn.execute(
-                """
-                INSERT INTO attempt_chunk_settlements(
-                    attempt_id, settlement_key, released_reserve_micros,
-                    confirmed_spend_micros, uncertain_spend_micros,
-                    cost_bound_violated, reconciled, settled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (attempt_id, settlement_key, rel_micros, conf_micros, unc_micros, overrun, now_iso),
-            )
-
-        _write_attempt_spend(
+        _attempt_budget_in_tx(conn, attempt_id, expected_worker_id, expected_claim_generation)
+        error = record_chunk(
             conn,
             attempt_id,
-            reserved=max(0, reserved - rel_micros),
-            confirmed=confirmed + conf_micros,
-            uncertain=uncertain + unc_micros,
-            violation_at=now_iso if overrun else None,
+            settlement_key,
+            reserve_usd=released_reserve_usd,
+            confirmed_usd=actual_chunk_spend_usd,
+            uncertain_usd=uncertain_spend_usd,
         )
-
-    if overrun:
-        raise CostBoundViolationError(
-            f"Actual chunk spend ${micros_to_usd(conf_micros + unc_micros):.6f} exceeded "
-            f"worst-case reservation ${micros_to_usd(rel_micros):.6f}"
-        )
+    if error:
+        raise error
 
 
 def reconcile_attempt_uncertain_spend(
@@ -1542,54 +1460,12 @@ def reconcile_attempt_uncertain_spend(
     settlement_key: str,
     verified_total_chunk_spend_usd: float,
 ) -> None:
-    """Idempotently replace uncertain spend for a settled chunk with verified provider usage."""
-    verified_micros = usd_to_micros_ceil(verified_total_chunk_spend_usd)
-    now_iso = utc_now().isoformat()
-
     with transaction(conn, immediate=True):
-        srow = conn.execute(
-            """
-            SELECT released_reserve_micros, confirmed_spend_micros,
-                   uncertain_spend_micros, reconciled
-            FROM attempt_chunk_settlements
-            WHERE attempt_id = ? AND settlement_key = ?
-            """,
-            (attempt_id, settlement_key),
-        ).fetchone()
-        if srow is None:
-            raise KeyError(f"Settlement record not found: {attempt_id}/{settlement_key}")
-        rel_micros, old_conf, old_unc, reconciled = srow
-        if reconciled:
-            return
-        delta_conf = verified_micros - old_conf
-        overrun = verified_micros > rel_micros
-
-        _, confirmed, uncertain = _attempt_budget_in_tx(conn, attempt_id, None, None)
-        conn.execute(
-            """
-            UPDATE attempt_chunk_settlements
-            SET confirmed_spend_micros = ?,
-                uncertain_spend_micros = 0,
-                cost_bound_violated = CASE WHEN ? = 1 THEN 1 ELSE cost_bound_violated END,
-                reconciled = 1,
-                settled_at = ?
-            WHERE attempt_id = ? AND settlement_key = ?
-            """,
-            (verified_micros, overrun, now_iso, attempt_id, settlement_key),
+        error = record_chunk(
+            conn, attempt_id, settlement_key, confirmed_usd=verified_total_chunk_spend_usd
         )
-        _write_attempt_spend(
-            conn,
-            attempt_id,
-            confirmed=max(0, confirmed + delta_conf),
-            uncertain=max(0, uncertain - old_unc),
-            violation_at=now_iso if overrun else None,
-        )
-
-    if overrun:
-        raise CostBoundViolationError(
-            f"Verified chunk spend ${micros_to_usd(verified_micros):.6f} exceeded "
-            f"worst-case reservation ${micros_to_usd(rel_micros):.6f}"
-        )
+    if error:
+        raise error
 
 
 def get_plan_budget_summary(

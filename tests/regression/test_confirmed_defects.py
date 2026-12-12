@@ -423,6 +423,11 @@ def test_b_materialisation_partial_spend_is_accounted(tmp_path: Path) -> None:
             assert sqlite_cp.get_plan_budget_summary(svc.cp_conn, plan.plan_id)[1] == pytest.approx(
                 verified
             )
+        events = svc.cp_conn.execute(
+            "SELECT event_type FROM chunk_events WHERE owner_id = ? ORDER BY event_type",
+            (att.attempt_id,),
+        ).fetchall()
+        assert events == [("SETTLED",), ("VERIFIED",)]
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
     finally:
         svc.close()
@@ -659,6 +664,12 @@ def test_b_boundary_failures_idempotent_settlement_and_reconciliation(tmp_path: 
         assert duckdb_dp.get_daily_production_spend_dp(
             svc.dp_conn, contract.transformation_id, "2026-12-20"
         ) == pytest.approx(0.004)
+        events = svc.dp_conn.execute(
+            "SELECT event_type, confirmed_spend_micros, uncertain_spend_micros "
+            "FROM chunk_events WHERE owner_id = ? ORDER BY event_type",
+            [run_id],
+        ).fetchall()
+        assert events == [("SETTLED", 3000, 5000), ("VERIFIED", 4000, 0)]
     finally:
         svc.close()
 

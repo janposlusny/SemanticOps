@@ -19,8 +19,8 @@ module. The suite does not drive the UI.
 
 ## Observed on Databricks Free Edition
 
-These are point-in-time experiments from 2026-12-12. The [verification scripts](scripts/phase2_verify/)
-are separate from the application and CI.
+Jan Poslušný authorised the workspace runs and model inference calls for these experiments
+on 2026-12-12. The [verification scripts](scripts/phase2_verify/) are separate from the application and CI.
 
 | Experiment | Observation | Boundary |
 | --- | --- | --- |

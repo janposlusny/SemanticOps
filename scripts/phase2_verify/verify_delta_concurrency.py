@@ -261,6 +261,53 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # 2A-ter: Blind INSERT vs Blind INSERT under Serializable + DVs=false (2 rounds)
+        # Demonstrates Databricks conflict matrix ("Cannot conflict"): UC MODIFY ACLs are needed.
+        # ------------------------------------------------------------------
+        print(
+            "\n=== Experiment 2A-ter: Blind INSERT vs Blind INSERT on Serializable (2 rounds) ==="
+        )
+        for rnd in range(1, 3):
+            curr_rows = execute_sql(
+                w,
+                args.warehouse_id,
+                f"SELECT COALESCE(MAX(generation), 0) FROM {pub_serial} "
+                "WHERE transformation_id = 't1'",
+            )
+            expected_gen = int(curr_rows[0][0])
+            next_gen = expected_gen + 1
+
+            def _make_blind_ins(
+                tag: str, r: int = rnd, exp_g: int = expected_gen, nxt_g: int = next_gen
+            ):
+                def _ins() -> tuple[str, str]:
+                    sql = (
+                        f"INSERT INTO {pub_serial} VALUES "
+                        f"('t1', {nxt_g}, {exp_g}, 'pub_ii_{r}_{tag}', 'rel_ii_{r}_{tag}')"
+                    )
+                    try:
+                        _, sid = execute_sql_with_meta(w, args.warehouse_id, sql)
+                        return "COMMITTED_OK", sid
+                    except RuntimeError as exc:
+                        return _short_err(exc)
+
+                return _ins
+
+            res_ii, ov_ii = _run_concurrent([_make_blind_ins("A"), _make_blind_ins("B")])
+            after_rows = execute_sql(
+                w,
+                args.warehouse_id,
+                f"SELECT COUNT(*), MAX(generation) FROM {pub_serial} "
+                "WHERE transformation_id = 't1'",
+            )
+            print(
+                f"Serializable Blind INSERT vs Blind INSERT Round {rnd} "
+                f"(exp={expected_gen}->{next_gen}, overlap={ov_ii}, "
+                f"rows={after_rows[0][0]}, max_gen={after_rows[0][1]}): "
+                f"A={res_ii[0][0]}({res_ii[0][1]}) | B={res_ii[1][0]}({res_ii[1][1]})"
+            )
+
+        # ------------------------------------------------------------------
         # 2B: Control (WriteSerializable + DVs=true): 5 MERGE rounds + 3 MERGE-vs-Blind-INSERT
         # ------------------------------------------------------------------
         execute_sql(w, args.warehouse_id, f"DROP TABLE IF EXISTS {pub_default}")

@@ -213,6 +213,7 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
         )
         for cid, old_s, new_s, lang in changed:
             print(f"         - {cid} ({lang}): {old_s} -> {new_s}")
+        print("✓ All executable invariants verified after every step.")
     finally:
         svc.close()
 
@@ -416,6 +417,7 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
             f"conv_001={gen3_rows['conv_001']['sentiment']}, conv_019 absent, "
             f"conv_022={gen3_rows['conv_022']['result_status']}."
         )
+        print("✓ All executable invariants verified after every step.")
     finally:
         svc.close()
 

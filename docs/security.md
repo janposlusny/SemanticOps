@@ -16,6 +16,7 @@ All privileged actions are enforced in domain services (`src/semanticops/service
 
 - **Databricks Apps SSO/OBO:** Human identity arrives via reverse-proxy headers (`X-Forwarded-User`, `X-Forwarded-Email`) and maps from workspace groups to SemanticOps roles.
 - **Control Plane (Lakebase):** Connects via service principal (`DATABRICKS_CLIENT_ID` / `generate_database_credential()`), while domain services record both `actor_user_id` / `actor_email` (human) and `acting_principal` (service principal) in every `audit_events` row ([ADR-0003](./adr/0003-control-plane-store.md), [ADR-0004](./adr/0004-prompt-registration-identity.md)).
+- **`publication_history` Unity Catalog ACLs:** Only the SemanticOps publishing service principal holds `MODIFY` on `publication_history`; pipelines, dashboards, stakeholders, and engineers receive `SELECT` only ([ADR-0001](./adr/0001-publication-protocol.md)). This is the primary defence against out-of-band blind `INSERT`s.
 - **No arbitrary stakeholder inputs:** Stakeholders can edit only prompt directives and bounded inference parameters (`allowed_models`, `temperature`, `max_tokens`) declared in the engineer-owned YAML contract.
 
 ## 3. Acceptance Data Isolation & Overfitting Mitigation

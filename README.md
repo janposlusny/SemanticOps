@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/hero-banner.png" alt="SemanticOps — Governed self-service semantics for AI data pipelines" width="100%" />
+  <img src="./docs/assets/hero-banner.jpg" alt="SemanticOps — Governed self-service semantics for AI data pipelines" width="100%" />
 </p>
 
 <p align="center">
@@ -71,6 +71,7 @@ flowchart LR
   - conv_001 (cs): negative -> neutral
   - conv_002 (en): negative -> neutral
   ...
+✓ All executable invariants verified after every step.
 ```
 
 </details>

@@ -61,7 +61,7 @@ def _canonical_value_str(value: Any, field_type: str) -> str:
     if field_type == "timestamp":
         if isinstance(value, datetime):
             dt = value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
-            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         return str(value)
     raise ValueError(f"Unsupported field type: {field_type}")
 
@@ -98,8 +98,8 @@ def duckdb_revision_sql(input_fields: Sequence[FieldSpec], table_alias: str = "s
         elif spec.type == "timestamp":
             expr = (
                 f"CASE WHEN typeof({col}) = 'TIMESTAMP WITH TIME ZONE' "
-                f"THEN strftime(timezone('UTC', {col}), '%Y-%m-%dT%H:%M:%SZ') "
-                f"ELSE strftime({col}, '%Y-%m-%dT%H:%M:%SZ') END"
+                f"THEN strftime(timezone('UTC', {col}), '%Y-%m-%dT%H:%M:%S.%fZ') "
+                f"ELSE strftime({col}, '%Y-%m-%dT%H:%M:%S.%fZ') END"
             )
         else:
             raise ValueError(f"Unsupported field type: {spec.type}")
@@ -129,8 +129,9 @@ def databricks_revision_sql(input_fields: Sequence[FieldSpec], table_alias: str 
         elif spec.type == "timestamp":
             expr = (
                 f"CASE WHEN typeof({col}) = 'timestamp_ntz' "
-                f"THEN date_format({col}, \"yyyy-MM-dd'T'HH:mm:ss'Z'\") "
-                f"ELSE date_format(convert_timezone('UTC', {col}), \"yyyy-MM-dd'T'HH:mm:ss'Z'\") "
+                f"THEN date_format({col}, \"yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'\") "
+                "ELSE date_format("
+                f"convert_timezone('UTC', {col}), \"yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'\") "
                 f"END"
             )
         else:

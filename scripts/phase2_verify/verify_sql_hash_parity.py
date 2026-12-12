@@ -55,6 +55,30 @@ def main() -> int:
             "created_at": datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC),
         },
         {
+            "id": "microseconds_a",
+            "language": "en",
+            "text": "Fractional timestamp A",
+            "retries": 1,
+            "vip": False,
+            "created_at": datetime(2026, 12, 1, 10, 0, 0, 123456, tzinfo=UTC),
+        },
+        {
+            "id": "microseconds_b",
+            "language": "en",
+            "text": "Fractional timestamp A",
+            "retries": 1,
+            "vip": False,
+            "created_at": datetime(2026, 12, 1, 10, 0, 0, 654321, tzinfo=UTC),
+        },
+        {
+            "id": "dst_spring_forward",
+            "language": "cs",
+            "text": "DST boundary",
+            "retries": 2,
+            "vip": True,
+            "created_at": datetime(2026, 3, 29, 0, 30, 0, 1, tzinfo=UTC),
+        },
+        {
             "id": "null_and_empty",
             "language": None,
             "text": "",
@@ -98,7 +122,7 @@ def main() -> int:
             ts_sql = (
                 "CAST(NULL AS TIMESTAMP)"
                 if v["created_at"] is None
-                else f"TIMESTAMP '{v['created_at'].strftime('%Y-%m-%d %H:%M:%S+00:00')}'"
+                else f"TIMESTAMP '{v['created_at'].strftime('%Y-%m-%d %H:%M:%S.%f+00:00')}'"
             )
             execute_sql(
                 w,
@@ -130,7 +154,7 @@ def main() -> int:
                 assert ok, f"Mismatch for {v['id']} under {tz}: py={py_hash} vs db={db_hash}"
 
         tz_fields = [FieldSpec(name="ts", type="timestamp")]
-        dt_naive = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
+        dt_naive = datetime(2026, 12, 1, 9, 0, 0, 42000, tzinfo=UTC)
         expected_ts = compute_input_revision({"ts": dt_naive}, tz_fields)
         execute_sql(w, args.warehouse_id, f"DROP TABLE IF EXISTS {tz_table}")
         _, ntz_create_stmt = execute_sql_with_meta(
@@ -141,7 +165,7 @@ def main() -> int:
         execute_sql(
             w,
             args.warehouse_id,
-            f"INSERT INTO {tz_table} VALUES ('ntz1', TIMESTAMP_NTZ '2026-12-01 09:00:00')",
+            f"INSERT INTO {tz_table} VALUES ('ntz1', TIMESTAMP_NTZ '2026-12-01 09:00:00.042000')",
         )
         ntz_expr = databricks_revision_sql(tz_fields, table_alias="src")
         print(f"Created {tz_table} (statement_id={ntz_create_stmt})")
@@ -160,8 +184,10 @@ def main() -> int:
             )
             assert ok, f"TIMESTAMP_NTZ mismatch under {tz}: py={expected_ts} vs db={db_hash}"
 
+        total_checks = len(vectors) * 2 + 2
         print(
-            f"[{datetime.now(UTC).isoformat()}] ALL DATABRICKS SQL HASH PARITY CHECKS PASSED (8/8)."
+            f"[{datetime.now(UTC).isoformat()}] "
+            f"ALL DATABRICKS SQL HASH PARITY CHECKS PASSED ({total_checks}/{total_checks})."
         )
         return 0
     finally:

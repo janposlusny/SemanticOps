@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -130,6 +131,80 @@ def test_timestamp_parity_with_non_utc_host_and_connect_dp(tmp_path: Path) -> No
     dp.close()
 
 
+def test_timestamp_microsecond_precision_dst_and_non_timestamp_stability() -> None:
+    """Verify fractional microseconds, whole seconds, TZ normalization, DST, and unchanged v1."""
+    # 1. Existing non-timestamp inputs retain byte-identical v1 SHA-256 digests.
+    text_fields = [
+        FieldSpec(name="language", type="string"),
+        FieldSpec(name="text", type="string"),
+    ]
+    assert (
+        compute_input_revision(
+            {
+                "language": "cs",
+                "text": "Příliš žluťoučký kůň úpěl ďábelské ódy! Zásilkovna & Česká pošta.",
+            },
+            text_fields,
+        )
+        == "f5424678e4bbafaf1bc5838bf5bde847e38c49eae9a49a44f0df9afe0f70a6de"
+    )
+
+    ts_fields = [FieldSpec(name="ts", type="timestamp")]
+    ts_a = datetime(2026, 12, 1, 10, 0, 0, 123456, tzinfo=UTC)
+    ts_b = datetime(2026, 12, 1, 10, 0, 0, 654321, tzinfo=UTC)
+    assert compute_input_revision({"ts": ts_a}, ts_fields) != compute_input_revision(
+        {"ts": ts_b}, ts_fields
+    )
+
+    # Timezone normalization: same instant with +02:00 / Europe/Prague == UTC instant.
+    plus2 = timezone(timedelta(hours=2))
+    ts_plus2 = datetime(2026, 7, 1, 12, 0, 0, 42000, tzinfo=plus2)
+    ts_utc_eq = datetime(2026, 7, 1, 10, 0, 0, 42000, tzinfo=UTC)
+    assert compute_input_revision({"ts": ts_plus2}, ts_fields) == compute_input_revision(
+        {"ts": ts_utc_eq}, ts_fields
+    )
+
+    # Whole-second timestamps normalize consistently with .000000Z.
+    ts_whole = datetime(2026, 12, 1, 10, 0, 0, 0, tzinfo=UTC)
+    # DST spring-forward (2026-03-29 Europe/Prague skips 02:00->03:00 CET->CEST)
+    prague = ZoneInfo("Europe/Prague")
+    dst_before = datetime(2026, 3, 29, 1, 30, 0, 1, tzinfo=prague)  # 00:30:00.000001Z
+    dst_after = datetime(2026, 3, 29, 3, 30, 0, 999999, tzinfo=prague)  # 01:30:00.999999Z
+    # DST fall-back (2026-10-25 02:30 occurs twice in Europe/Prague)
+    fall_first = datetime(2026, 10, 25, 2, 30, 0, 500000, tzinfo=prague, fold=0)  # 00:30Z
+    fall_second = datetime(2026, 10, 25, 2, 30, 0, 500000, tzinfo=prague, fold=1)  # 01:30Z
+    assert compute_input_revision({"ts": fall_first}, ts_fields) != compute_input_revision(
+        {"ts": fall_second}, ts_fields
+    )
+
+    sql_expr = duckdb_revision_sql(ts_fields, table_alias="src")
+    vectors = [
+        ("micro_a", ts_a),
+        ("micro_b", ts_b),
+        ("whole", ts_whole),
+        ("plus2", ts_plus2),
+        ("dst_before", dst_before),
+        ("dst_after", dst_after),
+        ("fall_0", fall_first),
+        ("fall_1", fall_second),
+        ("null_ts", None),
+    ]
+    for tz in ("UTC", "Europe/Prague"):
+        con = duckdb.connect(":memory:")
+        con.execute(f"SET TimeZone = '{tz}'")
+        con.execute("CREATE TABLE vec_tz (id VARCHAR, ts TIMESTAMPTZ)")
+        for vid, val in vectors:
+            con.execute("INSERT INTO vec_tz VALUES (?, ?)", [vid, val])
+        got = {
+            str(r[0]): str(r[1])
+            for r in con.execute(f"SELECT id, {sql_expr} FROM vec_tz src").fetchall()
+        }
+        assert len({got["micro_a"], got["micro_b"], got["whole"]}) == 3
+        for vid, val in vectors:
+            assert got[vid] == compute_input_revision({"ts": val}, ts_fields), (tz, vid)
+        con.close()
+
+
 def test_generated_view_deletion_modes_and_failed_status(tmp_path: Path) -> None:
     dp = duckdb_dp.connect_dp(tmp_path / "dp.duckdb")
     duckdb_dp.init_dp_schema(dp)
@@ -220,3 +295,4 @@ def test_databricks_revision_sql_generation() -> None:
     assert "CASE WHEN s.vip THEN 'true' ELSE 'false' END" in expr
     assert "convert_timezone('UTC', s.created_at)" in expr
     assert "typeof(s.created_at) = 'timestamp_ntz'" in expr
+    assert "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'" in expr

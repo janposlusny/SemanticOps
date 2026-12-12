@@ -46,6 +46,15 @@ def connect_cp(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _named_rows(
+    conn: sqlite3.Connection, sql: str, params: tuple[str | None, ...]
+) -> sqlite3.Cursor:
+    """Read model fields by name without changing other cursors on the connection."""
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    return cursor.execute(sql, params)
+
+
 @contextmanager
 def transaction(conn: sqlite3.Connection, *, immediate: bool = False) -> Iterator[None]:
     """Run SQLite operations atomically, joining an active transaction if present."""
@@ -354,52 +363,28 @@ def save_draft(conn: sqlite3.Connection, draft: Draft) -> None:
         )
 
 
+def _row_to_draft(row: sqlite3.Row) -> Draft:
+    fields = dict(row)
+    fields["inference_config"] = InferenceConfig.model_validate_json(
+        fields.pop("inference_config_json")
+    )
+    return Draft.model_validate(fields)
+
+
 def get_draft(conn: sqlite3.Connection, draft_id: str) -> Draft:
-    row = conn.execute(
-        """
-        SELECT draft_id, transformation_id, prompt_text, inference_config_json,
-               notes, created_by, created_at, updated_at
-        FROM drafts WHERE draft_id = ?
-        """,
-        (draft_id,),
-    ).fetchone()
+    row = _named_rows(conn, "SELECT * FROM drafts WHERE draft_id = ?", (draft_id,)).fetchone()
     if row is None:
         raise KeyError(f"Draft not found: {draft_id}")
-    return Draft(
-        draft_id=row[0],
-        transformation_id=row[1],
-        prompt_text=row[2],
-        inference_config=InferenceConfig.model_validate_json(row[3]),
-        notes=row[4],
-        created_by=row[5],
-        created_at=datetime.fromisoformat(row[6]),
-        updated_at=datetime.fromisoformat(row[7]),
-    )
+    return _row_to_draft(row)
 
 
 def list_drafts(conn: sqlite3.Connection, transformation_id: str) -> list[Draft]:
-    rows = conn.execute(
-        """
-        SELECT draft_id, transformation_id, prompt_text, inference_config_json,
-               notes, created_by, created_at, updated_at
-        FROM drafts WHERE transformation_id = ?
-        ORDER BY updated_at DESC
-        """,
+    rows = _named_rows(
+        conn,
+        "SELECT * FROM drafts WHERE transformation_id = ? ORDER BY updated_at DESC",
         (transformation_id,),
-    ).fetchall()
-    return [
-        Draft(
-            draft_id=r[0],
-            transformation_id=r[1],
-            prompt_text=r[2],
-            inference_config=InferenceConfig.model_validate_json(r[3]),
-            notes=r[4],
-            created_by=r[5],
-            created_at=datetime.fromisoformat(r[6]),
-            updated_at=datetime.fromisoformat(r[7]),
-        )
-        for r in rows
-    ]
+    )
+    return [_row_to_draft(row) for row in rows]
 
 
 def save_evaluation_run(conn: sqlite3.Connection, run: EvaluationRun) -> None:
@@ -429,32 +414,20 @@ def save_evaluation_run(conn: sqlite3.Connection, run: EvaluationRun) -> None:
 
 
 def list_evaluation_runs(conn: sqlite3.Connection, draft_id: str) -> list[EvaluationRun]:
-    rows = conn.execute(
-        """
-        SELECT eval_run_id, transformation_id, draft_id, dataset_kind, dataset_version,
-               prompt_text, inference_config_json, metrics_json, mlflow_run_id,
-               executed_by, created_at
-        FROM evaluation_runs WHERE draft_id = ?
-        ORDER BY created_at DESC
-        """,
+    rows = _named_rows(
+        conn,
+        "SELECT * FROM evaluation_runs WHERE draft_id = ? ORDER BY created_at DESC",
         (draft_id,),
-    ).fetchall()
-    return [
-        EvaluationRun(
-            eval_run_id=r[0],
-            transformation_id=r[1],
-            draft_id=r[2],
-            dataset_kind=r[3],
-            dataset_version=r[4],
-            prompt_text=r[5],
-            inference_config=InferenceConfig.model_validate_json(r[6]),
-            metrics=EvaluationMetrics.model_validate_json(r[7]),
-            mlflow_run_id=r[8],
-            executed_by=r[9],
-            created_at=datetime.fromisoformat(r[10]),
+    )
+    runs = []
+    for row in rows:
+        fields = dict(row)
+        fields["inference_config"] = InferenceConfig.model_validate_json(
+            fields.pop("inference_config_json")
         )
-        for r in rows
-    ]
+        fields["metrics"] = EvaluationMetrics.model_validate_json(fields.pop("metrics_json"))
+        runs.append(EvaluationRun.model_validate(fields))
+    return runs
 
 
 def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) -> None:
@@ -657,43 +630,20 @@ def create_acceptance_evaluation_intent(
         )
 
 
-def _row_to_acceptance_intent(row: tuple[Any, ...]) -> AcceptanceEvaluationIntent:
-    return AcceptanceEvaluationIntent(
-        eval_intent_id=str(row[0]),
-        transformation_id=str(row[1]),
-        release_id=str(row[2]),
-        execution_plan_id=str(row[3]) if row[3] is not None else None,
-        acceptance_dataset_version=str(row[4]),
-        status=row[5],
-        reserved_budget_usd=micros_to_usd(int(row[6])),
-        confirmed_spend_usd=micros_to_usd(int(row[7])),
-        uncertain_spend_usd=micros_to_usd(int(row[8])),
-        cost_bound_violated=bool(row[9]),
-        evidence_id=str(row[10]) if row[10] is not None else None,
-        worker_id=str(row[11]) if row[11] is not None else None,
-        lease_expires_at=datetime.fromisoformat(str(row[12])) if row[12] is not None else None,
-        claim_generation=int(row[13]),
-        error_message=str(row[14]) if row[14] is not None else None,
-        created_by=str(row[15]),
-        created_at=datetime.fromisoformat(str(row[16])),
-        finished_at=datetime.fromisoformat(str(row[17])) if row[17] is not None else None,
-    )
-
-
-_ACC_INTENT_COLS = """
-    eval_intent_id, transformation_id, release_id, execution_plan_id,
-    acceptance_dataset_version, status,
-    reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
-    cost_bound_violated, evidence_id, worker_id, lease_expires_at, claim_generation,
-    error_message, created_by, created_at, finished_at
-""".strip()
+def _row_to_acceptance_intent(row: sqlite3.Row) -> AcceptanceEvaluationIntent:
+    fields = dict(row)
+    fields["reserved_budget_usd"] = micros_to_usd(fields.pop("reserved_budget_micros"))
+    fields["confirmed_spend_usd"] = micros_to_usd(fields.pop("confirmed_spend_micros"))
+    fields["uncertain_spend_usd"] = micros_to_usd(fields.pop("uncertain_spend_micros"))
+    return AcceptanceEvaluationIntent.model_validate(fields)
 
 
 def get_acceptance_evaluation_intent(
     conn: sqlite3.Connection, eval_intent_id: str
 ) -> AcceptanceEvaluationIntent:
-    row = conn.execute(
-        f"SELECT {_ACC_INTENT_COLS} FROM acceptance_evaluation_intents WHERE eval_intent_id = ?",
+    row = _named_rows(
+        conn,
+        "SELECT * FROM acceptance_evaluation_intents WHERE eval_intent_id = ?",
         (eval_intent_id,),
     ).fetchone()
     if row is None:
@@ -704,14 +654,14 @@ def get_acceptance_evaluation_intent(
 def list_acceptance_evaluation_intents(
     conn: sqlite3.Connection, release_id: str
 ) -> list[AcceptanceEvaluationIntent]:
-    rows = conn.execute(
-        f"""
-        SELECT {_ACC_INTENT_COLS}
-        FROM acceptance_evaluation_intents WHERE release_id = ?
+    rows = _named_rows(
+        conn,
+        """
+        SELECT * FROM acceptance_evaluation_intents WHERE release_id = ?
         ORDER BY created_at DESC
         """,
         (release_id,),
-    ).fetchall()
+    )
     return [_row_to_acceptance_intent(r) for r in rows]
 
 
@@ -922,31 +872,11 @@ def fail_acceptance_evaluation_intent(
             )
 
 
-_ACC_EVIDENCE_COLS = """
-    evidence_id, transformation_id, release_id, acceptance_dataset_version,
-    acceptance_dataset_hash, evaluation_policy_hash, evaluation_impl_version,
-    baseline_release_id, baseline_evidence_id,
-    metrics_json, gate_outcomes_json, gate_passed, mlflow_run_id, created_at
-""".strip()
-
-
-def _row_to_acceptance_evidence(row: tuple[Any, ...]) -> AcceptanceEvidence:
-    return AcceptanceEvidence(
-        evidence_id=str(row[0]),
-        transformation_id=str(row[1]),
-        release_id=str(row[2]),
-        acceptance_dataset_version=str(row[3]),
-        acceptance_dataset_hash=str(row[4]),
-        evaluation_policy_hash=str(row[5]),
-        evaluation_impl_version=str(row[6]),
-        baseline_release_id=str(row[7]) if row[7] is not None else None,
-        baseline_evidence_id=str(row[8]) if row[8] is not None else None,
-        metrics=EvaluationMetrics.model_validate_json(row[9]),
-        gate_outcomes=json.loads(row[10]),
-        gate_passed=bool(row[11]),
-        mlflow_run_id=str(row[12]) if row[12] is not None else None,
-        created_at=datetime.fromisoformat(str(row[13])),
-    )
+def _row_to_acceptance_evidence(row: sqlite3.Row) -> AcceptanceEvidence:
+    fields = dict(row)
+    fields["metrics"] = EvaluationMetrics.model_validate_json(fields.pop("metrics_json"))
+    fields["gate_outcomes"] = json.loads(fields.pop("gate_outcomes_json"))
+    return AcceptanceEvidence.model_validate(fields)
 
 
 def save_acceptance_evidence(
@@ -1003,10 +933,10 @@ def save_acceptance_evidence(
 def get_latest_acceptance_evidence(
     conn: sqlite3.Connection, release_id: str
 ) -> AcceptanceEvidence | None:
-    row = conn.execute(
-        f"""
-        SELECT {_ACC_EVIDENCE_COLS}
-        FROM acceptance_evidence
+    row = _named_rows(
+        conn,
+        """
+        SELECT * FROM acceptance_evidence
         WHERE release_id = ?
         ORDER BY created_at DESC LIMIT 1
         """,
@@ -1018,9 +948,8 @@ def get_latest_acceptance_evidence(
 def get_acceptance_evidence_by_id(
     conn: sqlite3.Connection, evidence_id: str
 ) -> AcceptanceEvidence | None:
-    row = conn.execute(
-        f"SELECT {_ACC_EVIDENCE_COLS} FROM acceptance_evidence WHERE evidence_id = ?",
-        (evidence_id,),
+    row = _named_rows(
+        conn, "SELECT * FROM acceptance_evidence WHERE evidence_id = ?", (evidence_id,)
     ).fetchone()
     return _row_to_acceptance_evidence(row) if row is not None else None
 
@@ -1034,10 +963,10 @@ def get_comparable_acceptance_evidence(
     evaluation_impl_version: str,
 ) -> AcceptanceEvidence | None:
     """Return latest acceptance evidence matching dataset version, content hash, and impl."""
-    row = conn.execute(
-        f"""
-        SELECT {_ACC_EVIDENCE_COLS}
-        FROM acceptance_evidence
+    row = _named_rows(
+        conn,
+        """
+        SELECT * FROM acceptance_evidence
         WHERE release_id = ?
           AND acceptance_dataset_version = ?
           AND acceptance_dataset_hash = ?
@@ -1057,7 +986,8 @@ def get_comparable_acceptance_evidence(
 def get_acceptance_details_raw(
     conn: sqlite3.Connection, evidence_id: str
 ) -> list[AcceptanceFailureDetail]:
-    rows = conn.execute(
+    rows = _named_rows(
+        conn,
         """
         SELECT record_id, slice_name, expected_sentiment, predicted_sentiment, error_code
         FROM acceptance_evidence_details
@@ -1065,17 +995,8 @@ def get_acceptance_details_raw(
         ORDER BY record_id ASC
         """,
         (evidence_id,),
-    ).fetchall()
-    return [
-        AcceptanceFailureDetail(
-            record_id=r[0],
-            slice_name=r[1],
-            expected_sentiment=r[2],
-            predicted_sentiment=r[3],
-            error_code=r[4],
-        )
-        for r in rows
-    ]
+    )
+    return [AcceptanceFailureDetail.model_validate(dict(row)) for row in rows]
 
 
 def save_execution_plan(conn: sqlite3.Connection, plan: ExecutionPlan) -> None:
@@ -1104,56 +1025,24 @@ def save_execution_plan(conn: sqlite3.Connection, plan: ExecutionPlan) -> None:
 
 
 def get_execution_plan(conn: sqlite3.Connection, plan_id: str) -> ExecutionPlan:
-    row = conn.execute(
-        """
-        SELECT plan_id, transformation_id, release_id, scope, snapshot_policy,
-               authorised_budget_usd, coverage_tolerance, expected_publication_generation,
-               created_by, created_at
-        FROM execution_plans WHERE plan_id = ?
-        """,
-        (plan_id,),
+    row = _named_rows(
+        conn, "SELECT * FROM execution_plans WHERE plan_id = ?", (plan_id,)
     ).fetchone()
     if row is None:
         raise KeyError(f"ExecutionPlan not found: {plan_id}")
-    return ExecutionPlan(
-        plan_id=row[0],
-        transformation_id=row[1],
-        release_id=row[2],
-        scope=row[3],
-        snapshot_policy=row[4],
-        authorised_budget_usd=float(row[5]),
-        coverage_tolerance=float(row[6]),
-        expected_publication_generation=int(row[7]),
-        created_by=row[8],
-        created_at=datetime.fromisoformat(row[9]),
-    )
+    return ExecutionPlan.model_validate(dict(row))
 
 
 def get_plan_for_release(conn: sqlite3.Connection, release_id: str) -> ExecutionPlan | None:
-    row = conn.execute(
+    row = _named_rows(
+        conn,
         """
-        SELECT plan_id, transformation_id, release_id, scope, snapshot_policy,
-               authorised_budget_usd, coverage_tolerance, expected_publication_generation,
-               created_by, created_at
-        FROM execution_plans WHERE release_id = ?
+        SELECT * FROM execution_plans WHERE release_id = ?
         ORDER BY created_at DESC LIMIT 1
         """,
         (release_id,),
     ).fetchone()
-    if row is None:
-        return None
-    return ExecutionPlan(
-        plan_id=row[0],
-        transformation_id=row[1],
-        release_id=row[2],
-        scope=row[3],
-        snapshot_policy=row[4],
-        authorised_budget_usd=float(row[5]),
-        coverage_tolerance=float(row[6]),
-        expected_publication_generation=int(row[7]),
-        created_by=row[8],
-        created_at=datetime.fromisoformat(row[9]),
-    )
+    return ExecutionPlan.model_validate(dict(row)) if row is not None else None
 
 
 def save_authorisation(conn: sqlite3.Connection, auth: Authorisation) -> None:
@@ -1186,57 +1075,16 @@ def save_authorisation(conn: sqlite3.Connection, auth: Authorisation) -> None:
 def get_authorisation_for_plan(
     conn: sqlite3.Connection, execution_plan_id: str
 ) -> Authorisation | None:
-    row = conn.execute(
+    row = _named_rows(
+        conn,
         """
-        SELECT authorisation_id, transformation_id, kind, actor_id, actor_email,
-               reason, release_id, acceptance_evidence_id, execution_plan_id,
-               expected_generation, budget_amount_usd, created_at
-        FROM authorisations
+        SELECT * FROM authorisations
         WHERE execution_plan_id = ? AND kind = ?
         ORDER BY created_at DESC LIMIT 1
         """,
         (execution_plan_id, AuthorisationKind.PUBLISH_NEW_RELEASE.value),
     ).fetchone()
-    if row is None:
-        return None
-    return Authorisation(
-        authorisation_id=row[0],
-        transformation_id=row[1],
-        kind=AuthorisationKind(row[2]),
-        actor_id=row[3],
-        actor_email=row[4],
-        reason=row[5],
-        release_id=row[6],
-        acceptance_evidence_id=row[7],
-        execution_plan_id=row[8],
-        expected_generation=row[9],
-        budget_amount_usd=row[10],
-        created_at=datetime.fromisoformat(row[11]),
-    )
-
-
-_EXEC_INTENT_COLS = """
-    intent_id, transformation_id, execution_plan_id, release_id,
-    authorisation_id, idempotency_token, status, claimed_by,
-    lease_expires_at, claim_generation, created_by, created_at
-""".strip()
-
-
-def _row_to_execution_intent(row: tuple[Any, ...]) -> ExecutionIntent:
-    return ExecutionIntent(
-        intent_id=str(row[0]),
-        transformation_id=str(row[1]),
-        execution_plan_id=str(row[2]),
-        release_id=str(row[3]),
-        authorisation_id=str(row[4]),
-        idempotency_token=str(row[5]),
-        status=row[6],
-        claimed_by=str(row[7]) if row[7] is not None else None,
-        lease_expires_at=datetime.fromisoformat(str(row[8])) if row[8] is not None else None,
-        claim_generation=int(row[9]),
-        created_by=str(row[10]),
-        created_at=datetime.fromisoformat(str(row[11])),
-    )
+    return Authorisation.model_validate(dict(row)) if row is not None else None
 
 
 def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -> None:
@@ -1267,39 +1115,35 @@ def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -
 
 
 def get_execution_intent(conn: sqlite3.Connection, intent_id: str) -> ExecutionIntent:
-    row = conn.execute(
-        f"SELECT {_EXEC_INTENT_COLS} FROM execution_intents WHERE intent_id = ?",
-        (intent_id,),
+    row = _named_rows(
+        conn, "SELECT * FROM execution_intents WHERE intent_id = ?", (intent_id,)
     ).fetchone()
     if row is None:
         raise KeyError(f"ExecutionIntent not found: {intent_id}")
-    return _row_to_execution_intent(row)
+    return ExecutionIntent.model_validate(dict(row))
 
 
 def get_execution_intent_by_token(
     conn: sqlite3.Connection, idempotency_token: str
 ) -> ExecutionIntent | None:
-    row = conn.execute(
-        f"SELECT {_EXEC_INTENT_COLS} FROM execution_intents WHERE idempotency_token = ?",
-        (idempotency_token,),
+    row = _named_rows(
+        conn, "SELECT * FROM execution_intents WHERE idempotency_token = ?", (idempotency_token,)
     ).fetchone()
-    if row is None:
-        return None
-    return _row_to_execution_intent(row)
+    return ExecutionIntent.model_validate(dict(row)) if row is not None else None
 
 
 def list_execution_intents(
     conn: sqlite3.Connection, transformation_id: str
 ) -> list[ExecutionIntent]:
-    rows = conn.execute(
-        f"""
-        SELECT {_EXEC_INTENT_COLS}
-        FROM execution_intents WHERE transformation_id = ?
+    rows = _named_rows(
+        conn,
+        """
+        SELECT * FROM execution_intents WHERE transformation_id = ?
         ORDER BY created_at DESC
         """,
         (transformation_id,),
-    ).fetchall()
-    return [_row_to_execution_intent(r) for r in rows]
+    )
+    return [ExecutionIntent.model_validate(dict(row)) for row in rows]
 
 
 def _assert_intent_ownership_in_tx(
@@ -1981,7 +1825,8 @@ def get_plan_budget_summary(
 
 
 def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> ExecutionAttempt:
-    row = conn.execute(
+    row = _named_rows(
+        conn,
         """
         SELECT attempt_id, execution_plan_id, execution_intent_id, transformation_id,
                release_id, state, source_snapshot_ref, estimated_cost_usd,
@@ -1994,25 +1839,11 @@ def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> Executio
     ).fetchone()
     if row is None:
         raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
-    return ExecutionAttempt(
-        attempt_id=row[0],
-        execution_plan_id=row[1],
-        execution_intent_id=row[2],
-        transformation_id=row[3],
-        release_id=row[4],
-        state=AttemptState(row[5]),
-        source_snapshot_ref=row[6],
-        estimated_cost_usd=float(row[7]),
-        reserved_budget_usd=micros_to_usd(int(row[8])),
-        recorded_spend_usd=micros_to_usd(int(row[9])),
-        uncertain_spend_usd=micros_to_usd(int(row[10])),
-        cost_bound_violated=bool(row[11]),
-        worker_id=row[12],
-        claim_generation=int(row[13]),
-        error_message=row[14],
-        started_at=datetime.fromisoformat(row[15]) if row[15] else None,
-        finished_at=datetime.fromisoformat(row[16]) if row[16] else None,
-    )
+    fields = dict(row)
+    fields["reserved_budget_usd"] = micros_to_usd(fields.pop("reserved_budget_micros"))
+    fields["recorded_spend_usd"] = micros_to_usd(fields.pop("confirmed_spend_micros"))
+    fields["uncertain_spend_usd"] = micros_to_usd(fields.pop("uncertain_spend_micros"))
+    return ExecutionAttempt.model_validate(fields)
 
 
 def get_latest_attempt_for_plan(
@@ -2073,65 +1904,28 @@ def update_publication_intent_status(
 
 
 def get_publication_intent(conn: sqlite3.Connection, publication_id: str) -> PublicationIntent:
-    row = conn.execute(
-        """
-        SELECT publication_id, transformation_id, release_id, authorisation_id,
-               authorisation_kind, execution_plan_id, execution_attempt_id,
-               expected_generation, status, created_by, created_at, reconciled_at
-        FROM publication_intents WHERE publication_id = ?
-        """,
-        (publication_id,),
+    row = _named_rows(
+        conn, "SELECT * FROM publication_intents WHERE publication_id = ?", (publication_id,)
     ).fetchone()
     if row is None:
         raise KeyError(f"PublicationIntent not found: {publication_id}")
-    return _row_to_publication_intent(row)
-
-
-def _row_to_publication_intent(row: tuple[Any, ...]) -> PublicationIntent:
-    return PublicationIntent(
-        publication_id=row[0],
-        transformation_id=row[1],
-        release_id=row[2],
-        authorisation_id=row[3],
-        authorisation_kind=AuthorisationKind(row[4]),
-        execution_plan_id=row[5],
-        execution_attempt_id=row[6],
-        expected_generation=int(row[7]),
-        status=row[8],
-        created_by=row[9],
-        created_at=datetime.fromisoformat(row[10]),
-        reconciled_at=datetime.fromisoformat(row[11]) if row[11] else None,
-    )
+    return PublicationIntent.model_validate(dict(row))
 
 
 def list_pending_publication_intents(
     conn: sqlite3.Connection, transformation_id: str | None = None
 ) -> list[PublicationIntent]:
     """List PENDING publication intents for reconciliation after worker crash."""
-    if transformation_id is not None:
-        rows = conn.execute(
-            """
-            SELECT publication_id, transformation_id, release_id, authorisation_id,
-                   authorisation_kind, execution_plan_id, execution_attempt_id,
-                   expected_generation, status, created_by, created_at, reconciled_at
-            FROM publication_intents
-            WHERE status = 'PENDING' AND transformation_id = ?
-            ORDER BY created_at ASC
-            """,
-            (transformation_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT publication_id, transformation_id, release_id, authorisation_id,
-                   authorisation_kind, execution_plan_id, execution_attempt_id,
-                   expected_generation, status, created_by, created_at, reconciled_at
-            FROM publication_intents
-            WHERE status = 'PENDING'
-            ORDER BY created_at ASC
-            """
-        ).fetchall()
-    return [_row_to_publication_intent(r) for r in rows]
+    rows = _named_rows(
+        conn,
+        """
+        SELECT * FROM publication_intents
+        WHERE status = 'PENDING' AND (? IS NULL OR transformation_id = ?)
+        ORDER BY created_at ASC
+        """,
+        (transformation_id, transformation_id),
+    )
+    return [PublicationIntent.model_validate(dict(row)) for row in rows]
 
 
 def get_daily_production_spend(
@@ -2189,27 +1983,13 @@ def record_audit_event(conn: sqlite3.Connection, event: AuditEvent) -> None:
 
 
 def list_audit_events(conn: sqlite3.Connection, transformation_id: str) -> list[AuditEvent]:
-    rows = conn.execute(
+    rows = _named_rows(
+        conn,
         """
-        SELECT event_id, transformation_id, event_type, actor_user_id, actor_email,
-               acting_principal, object_id, details_json, created_at
-        FROM audit_events
+        SELECT * FROM audit_events
         WHERE transformation_id = ?
         ORDER BY created_at ASC
         """,
         (transformation_id,),
-    ).fetchall()
-    return [
-        AuditEvent(
-            event_id=r[0],
-            transformation_id=r[1],
-            event_type=r[2],
-            actor_user_id=r[3],
-            actor_email=r[4],
-            acting_principal=r[5],
-            object_id=r[6],
-            details_json=r[7],
-            created_at=datetime.fromisoformat(r[8]),
-        )
-        for r in rows
-    ]
+    )
+    return [AuditEvent.model_validate(dict(row)) for row in rows]

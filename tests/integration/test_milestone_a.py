@@ -17,7 +17,7 @@ from semanticops.domain.models import (
     TransformationContract,
     local_identities,
 )
-from semanticops.persistence import duckdb_dp
+from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.workflow import SemanticOpsService, load_source_jsonl
 
 
@@ -92,6 +92,8 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         )
         exp_run = svc.run_draft_evaluation(alice, draft_id=d2.draft_id, dataset_kind="exploration")
         val_run = svc.run_draft_evaluation(alice, draft_id=d2.draft_id, dataset_kind="validation")
+        assert sqlite_cp.list_drafts(svc.cp_conn, contract.transformation_id) == [d2, d1]
+        assert sqlite_cp.list_evaluation_runs(svc.cp_conn, d2.draft_id) == [val_run, exp_run]
         assert exp_run.metrics.accuracy == 1.0
         assert val_run.metrics.accuracy == 1.0
         assert exp_run.mlflow_run_id is not None

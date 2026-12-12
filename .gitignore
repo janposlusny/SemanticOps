@@ -9,3 +9,4 @@ __pycache__/
 .hypothesis/
 .coverage
 .import_linter_cache/
+/docs/archive/implementation-hardening.md

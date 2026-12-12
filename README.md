@@ -20,7 +20,7 @@
   <a href="#adding-it-to-an-existing-pipeline">Onboarding</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#how-its-built">Architecture</a> ·
-  <a href="#status">Status</a>
+  <a href="./STATUS.md">Status</a>
 </p>
 
 ---
@@ -78,15 +78,15 @@ flowchart LR
 
 ## What it guarantees
 
-These are checked as executable invariants after every step of the demos and tests:
+The [invariant checks](docs/architecture.md) and service tests cover these properties.
 
 - **No mixed releases.** Downstream consumers only ever see results from a single published release.
 - **No unapproved publication.** A rejected, withdrawn, failed or self-approved release can never become the published one.
-- **Committed results never change.** Retries and crashes cannot overwrite a result; the first valid write wins.
-- **Budgets hold across retries.** Cumulative spend for a reprocessing plan never exceeds what was approved, and standing production runs have per-run and daily caps.
+- **Committed results never change.** The first valid write wins across crashes and retries.
+- **Reservations survive retries.** Each chunk must fit the remaining budget. If actual spend exceeds the estimate, the system records the overrun and halts.
 - **Deleted records disappear immediately,** and an in-flight reprocessing run cannot bring erased data back.
 - **Every result is traceable** to its input revision, release and execution run.
-- **Stakeholders can't game the acceptance gate.** They see pass/fail per gate, never the hidden acceptance data.
+- **Stakeholders see only gate outcomes.** The service restricts acceptance metrics and limits repeated submissions.
 
 ## Adding it to an existing pipeline
 
@@ -106,37 +106,27 @@ Downstream consumers switch once to the generated view `v_customer_sentiment_cur
 
 ## Quick start
 
-Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/). The standalone demos reset
+`.semanticops_demo/`, also used by the UI. Pass `--data-dir` to use a separate directory.
 
 ```bash
 uv sync
 uv run prek install                # once per development checkout
-uv run semanticops demo             # the happy path: edit -> evaluate -> approve -> reprocess -> publish
+uv run semanticops demo             # edit, evaluate, approve, reprocess and publish
 uv run semanticops demo --failures  # crashes, retries, mid-run deletions, budget exhaustion, rollback
 uv run semanticops ui               # minimal Streamlit stakeholder and reviewer screens
-uv run pytest                       # tests, including invariant checks
+scripts/check.sh                    # same checks as CI, with isolated demo data
 ```
 
 ## How it's built
 
-- **Control plane** (SQLite locally, Lakebase planned on Databricks): drafts, frozen releases, approvals, budgets, durable intents, audit log.
-- **Data plane** (DuckDB locally, Delta Lake on Databricks): unmodified source tables, immutable results, append-only publication history, per-transformation read views.
+- **Control plane** (SQLite locally, Lakebase planned): drafts, frozen releases, approvals, budgets, durable intents, audit log.
+- **Data plane** (DuckDB locally, Delta Lake planned): unmodified source tables, immutable results, append-only publication history, per-transformation read views.
 - **Production pipelines touch only the data plane.** They need no connection to the control plane or MLflow, so they keep running if the app is down.
 - **There are no distributed transactions.** Cross-store consistency comes from durable intents, conditional writes and reconciliation by `publication_id`.
 
-The full reasoning is in [docs/architecture.md](./docs/architecture.md) and the [architecture decision records](./docs/adr/).
-
-## Status
-
-| Area | Status |
-| --- | --- |
-| Full local workflow, failure handling, rollback | Implemented and tested locally |
-| Revision hash parity, Databricks SQL vs Python | Verified on Databricks Free Edition (8/8 checks under `UTC` and `Europe/Prague`, using shipping `databricks_revision_sql`) |
-| Delta concurrency for publication and spend caps | Verified on Free Edition (25×4 publication rounds, 15×4 fresh-date spend-cap rounds, and `WriteSerializable` blind-`INSERT` control) |
-| Real model (Llama 3.3 70B) with the same prompts | Initial 68-call single pass completed (same 5 of 20 conversations changed); 2-pass determinism repeat deferred due to Free Edition QPS rate limit (~7 RPM); human-in-the-loop usefulness test open |
-| Lakebase, Databricks App, user authorisation, job idempotency | Not yet tested |
-
-Local tests use a deterministic rule-based classifier and prove protocol logic, not Databricks isolation guarantees. See [docs/phase-2-verification-report.md](./docs/phase-2-verification-report.md) and the raw logs in [docs/evidence/](./docs/evidence/) for what has been verified on Databricks.
+See [architecture decisions](DECISIONS.md), [access controls](docs/security.md) and
+[verification status](STATUS.md) for what has been tested locally and on Databricks.
 
 ## Repository map
 
@@ -152,8 +142,8 @@ src/semanticops/
   inference/        deterministic local classifier
   ui/               Streamlit screens
 examples/           an existing pipeline before and after onboarding
-scripts/            Databricks verification scripts
-docs/               architecture, ADRs, security, onboarding, assets, verification report & raw logs
+scripts/            shared checks and Databricks experiments
+docs/               invariants, security, onboarding, assets and raw evidence
 ```
 
 ## License

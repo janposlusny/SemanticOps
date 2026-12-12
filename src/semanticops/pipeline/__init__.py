@@ -53,12 +53,40 @@ class ResolvedRelease(BaseModel):
     bound_guarantee: str = "estimated_conservative"
     production_execution_policy: ProductionExecutionPolicy
 
+    @classmethod
+    def from_manifest(cls, manifest: TransformationManifest) -> ResolvedRelease:
+        """Take all execution settings from one frozen manifest."""
+        return cls.model_validate(manifest, from_attributes=True)
+
+    def reserve_micros(self, payload: dict[str, Any]) -> int:
+        """Round each record's worst-case cost up before summing a batch."""
+        return usd_to_micros_ceil(
+            estimate_worst_case_record_cost_usd(
+                payload,
+                self.prompt_text,
+                self.inference_config,
+                self.max_cost_per_token_usd,
+                per_request_overhead_tokens=self.per_request_overhead_tokens,
+                bound_safety_multiplier=self.bound_safety_multiplier,
+            )
+        )
+
 
 @dataclass(frozen=True)
 class PendingRecord:
     record_id: str
     input_revision: str
     payload: dict[str, Any]
+
+    def outcome(self, result: InferenceResult) -> InferenceOutcome:
+        return InferenceOutcome(
+            input_record_id=self.record_id,
+            input_revision=self.input_revision,
+            output=result.output,
+            error_code=result.error_code,
+            cost_usd=result.cost_usd,
+            tokens=result.prompt_tokens + result.completion_tokens,
+        )
 
 
 @dataclass(frozen=True)
@@ -107,28 +135,6 @@ class ProductionRunGuard:
             self._finished = True
 
 
-def _manifest_to_resolved(
-    manifest: TransformationManifest, generation: int | None = None
-) -> ResolvedRelease:
-    return ResolvedRelease(
-        release_id=manifest.release_id,
-        transformation_id=manifest.transformation_id,
-        generation=generation,
-        prompt_text=manifest.prompt_text,
-        inference_config=manifest.inference_config,
-        source_table=manifest.source_table,
-        source_record_id=manifest.source_record_id,
-        input_fields=manifest.input_fields,
-        deletion_semantics=manifest.deletion_semantics,
-        max_result_retries=manifest.max_result_retries,
-        max_cost_per_token_usd=manifest.max_cost_per_token_usd,
-        per_request_overhead_tokens=manifest.per_request_overhead_tokens,
-        bound_safety_multiplier=manifest.bound_safety_multiplier,
-        bound_guarantee=manifest.bound_guarantee,
-        production_execution_policy=manifest.production_execution_policy,
-    )
-
-
 def resolve_published_release(
     dp_conn: duckdb.DuckDBPyConnection, transformation_id: str
 ) -> ResolvedRelease:
@@ -137,7 +143,7 @@ def resolve_published_release(
     if pub is None:
         raise LookupError(f"No published release found for {transformation_id}")
     manifest = TransformationManifest.model_validate_json(pub.manifest_json)
-    return _manifest_to_resolved(manifest, generation=pub.generation)
+    return ResolvedRelease.from_manifest(manifest).model_copy(update={"generation": pub.generation})
 
 
 def resolve_plan_release(
@@ -146,7 +152,7 @@ def resolve_plan_release(
     """Resolve exact release and plan for a materialisation attempt."""
     plan = sqlite_cp.get_execution_plan(cp_conn, execution_plan_id)
     manifest = sqlite_cp.get_manifest(cp_conn, plan.release_id)
-    return _manifest_to_resolved(manifest), plan
+    return ResolvedRelease.from_manifest(manifest), plan
 
 
 def pending_records_from_view(
@@ -309,50 +315,31 @@ def run_production_batch(
     stopped_by_cap = False
     status = "SUCCEEDED"
 
+    def reserve_chunk(amount_usd: float) -> bool:
+        return duckdb_dp.reserve_production_chunk_budget(
+            dp_conn,
+            run_id=run_id,
+            transformation_id=release.transformation_id,
+            spend_date=day,
+            chunk_reserve_usd=amount_usd,
+            max_cost_per_run=policy.max_cost_per_run,
+            max_daily_cost=policy.max_daily_cost,
+        )
+
     try:
         idx = 0
         chunk_num = 0
         while idx < len(pending):
             chunk = pending[idx : idx + chunk_size]
-            item_reserves_micros = [
-                usd_to_micros_ceil(
-                    estimate_worst_case_record_cost_usd(
-                        p.payload,
-                        release.prompt_text,
-                        release.inference_config,
-                        release.max_cost_per_token_usd,
-                        per_request_overhead_tokens=release.per_request_overhead_tokens,
-                        bound_safety_multiplier=release.bound_safety_multiplier,
-                    )
-                )
-                for p in chunk
-            ]
-            chunk_reserve_micros = sum(item_reserves_micros)
-            chunk_reserve = micros_to_usd(chunk_reserve_micros)
-            reserved = duckdb_dp.reserve_production_chunk_budget(
-                dp_conn,
-                run_id=run_id,
-                transformation_id=release.transformation_id,
-                spend_date=day,
-                chunk_reserve_usd=chunk_reserve,
-                max_cost_per_run=policy.max_cost_per_run,
-                max_daily_cost=policy.max_daily_cost,
-            )
+            item_reserves_micros = [release.reserve_micros(item.payload) for item in chunk]
+            chunk_reserve = micros_to_usd(sum(item_reserves_micros))
+            reserved = reserve_chunk(chunk_reserve)
             if not reserved and len(chunk) > 1:
                 # Shrink to single record so partial progress succeeds up to the exact cap.
                 chunk = pending[idx : idx + 1]
                 item_reserves_micros = item_reserves_micros[:1]
-                chunk_reserve_micros = item_reserves_micros[0]
-                chunk_reserve = micros_to_usd(chunk_reserve_micros)
-                reserved = duckdb_dp.reserve_production_chunk_budget(
-                    dp_conn,
-                    run_id=run_id,
-                    transformation_id=release.transformation_id,
-                    spend_date=day,
-                    chunk_reserve_usd=chunk_reserve,
-                    max_cost_per_run=policy.max_cost_per_run,
-                    max_daily_cost=policy.max_daily_cost,
-                )
+                chunk_reserve = micros_to_usd(item_reserves_micros[0])
+                reserved = reserve_chunk(chunk_reserve)
             if not reserved:
                 stopped_by_cap = True
                 break
@@ -361,23 +348,13 @@ def run_production_batch(
             outcomes: list[InferenceOutcome] = []
             confirmed_chunk_micros = 0
             in_flight_idx: int | None = None
-            chunk_settled = False
             try:
                 for item_i, item in enumerate(chunk):
                     in_flight_idx = item_i
                     res = classify_fn(item.payload, release)
                     in_flight_idx = None
                     confirmed_chunk_micros += usd_to_micros_ceil(res.cost_usd)
-                    outcomes.append(
-                        InferenceOutcome(
-                            input_record_id=item.record_id,
-                            input_revision=item.input_revision,
-                            output=res.output,
-                            error_code=res.error_code,
-                            cost_usd=res.cost_usd,
-                            tokens=res.prompt_tokens + res.completion_tokens,
-                        )
-                    )
+                    outcomes.append(item.outcome(res))
 
                 summary = write_results(
                     dp_conn, outcomes, release=release, execution_attempt_id=run_id
@@ -390,25 +367,23 @@ def run_production_batch(
                     uncertain_spend_usd=0.0,
                     settlement_key=settlement_key,
                 )
-                chunk_settled = True
             except CostBoundViolationError:
                 raise
             except Exception:
-                if not chunk_settled:
-                    uncertain_micros = (
-                        item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
+                uncertain_micros = (
+                    item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
+                )
+                try:
+                    duckdb_dp.settle_production_chunk_budget(
+                        dp_conn,
+                        run_id=run_id,
+                        released_reserve_usd=chunk_reserve,
+                        actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
+                        uncertain_spend_usd=micros_to_usd(uncertain_micros),
+                        settlement_key=settlement_key,
                     )
-                    try:
-                        duckdb_dp.settle_production_chunk_budget(
-                            dp_conn,
-                            run_id=run_id,
-                            released_reserve_usd=chunk_reserve,
-                            actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
-                            uncertain_spend_usd=micros_to_usd(uncertain_micros),
-                            settlement_key=settlement_key,
-                        )
-                    except CostBoundViolationError:
-                        pass
+                except CostBoundViolationError:
+                    pass
                 raise
 
             total_spend_micros += confirmed_chunk_micros

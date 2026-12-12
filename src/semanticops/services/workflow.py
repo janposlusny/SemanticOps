@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Any, Literal
 
@@ -65,11 +68,10 @@ from semanticops.inference.fake import (
 from semanticops.persistence import duckdb_dp, mlflow_local, sqlite_cp
 from semanticops.persistence.duckdb_dp import WriteSummary
 from semanticops.pipeline import (
+    PendingRecord,
     ResolvedRelease,
     begin_production_run,
     records_missing_results,
-    resolve_plan_release,
-    resolve_published_release,
     run_production_batch,
     write_results,
 )
@@ -1148,6 +1150,38 @@ class SemanticOpsService:
             )
         return intent
 
+    def _live_rows(self, manifest: TransformationManifest) -> list[duckdb_dp.SourceRow]:
+        return duckdb_dp.load_live_source_rows(
+            self.dp_conn,
+            source_table=manifest.source_table,
+            source_record_id=manifest.source_record_id,
+            input_fields=manifest.input_fields,
+            deletion_semantics=manifest.deletion_semantics,
+        )
+
+    def _check_coverage(
+        self,
+        rows: list[duckdb_dp.SourceRow],
+        manifest: TransformationManifest,
+        tolerance: float,
+        *,
+        label: str = "Coverage",
+    ) -> int:
+        committed = duckdb_dp.get_committed_result_keys(
+            self.dp_conn, manifest.transformation_id, manifest.release_id
+        )
+        covered = sum(
+            (row.record_id, compute_input_revision(row.payload, manifest.input_fields)) in committed
+            for row in rows
+        )
+        missing_ratio = (len(rows) - covered) / len(rows) if rows else 0.0
+        if missing_ratio > tolerance:
+            raise ValidationPolicyError(
+                f"{label} check failed: missing ratio {missing_ratio:.4f} > "
+                f"tolerance {tolerance:.4f}"
+            )
+        return covered
+
     def run_materialisation_for_intent(
         self,
         actor: ActorContext,
@@ -1155,7 +1189,7 @@ class SemanticOpsService:
         intent_id: str,
         chunk_size: int = 5,
         faults: FaultInjector | None = None,
-        classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
+        classify_fn: Classifier | None = None,
         worker_id: str | None = None,
         claim_generation: int | None = None,
         lease_seconds: float = 60.0,
@@ -1163,9 +1197,7 @@ class SemanticOpsService:
         """Execute chunked materialisation from durable intent using frozen manifest fields."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
-        fenced = worker_id is not None and claim_generation is not None
-        if fenced:
-            assert worker_id is not None and claim_generation is not None
+        if worker_id is not None and claim_generation is not None:
             sqlite_cp.assert_execution_intent_ownership(
                 self.cp_conn,
                 intent.intent_id,
@@ -1175,13 +1207,10 @@ class SemanticOpsService:
             if faults is not None and faults.crash_after_claim:
                 raise SystemExit(f"Simulated hard crash right after claiming {intent.intent_id}")
 
-        resolved, plan = resolve_plan_release(self.cp_conn, intent.execution_plan_id)
-        manifest = sqlite_cp.get_manifest(self.cp_conn, resolved.release_id)
-        infer = classify_fn or (
-            lambda text, language, prompt_text, config: classify_text(
-                text=text, language=language, prompt_text=prompt_text, config=config
-            )
-        )
+        plan = sqlite_cp.get_execution_plan(self.cp_conn, intent.execution_plan_id)
+        manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
+        resolved = ResolvedRelease.from_manifest(manifest)
+        infer = classify_fn or _classify
 
         if manifest.state != ManifestState.APPROVED:
             raise StateTransitionError(
@@ -1189,7 +1218,7 @@ class SemanticOpsService:
                 f"(state={manifest.state.value})"
             )
 
-        if not fenced:
+        if worker_id is None or claim_generation is None:
             sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
         source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
         snapshot_ref = f"source_version:{source_ver}"
@@ -1201,20 +1230,9 @@ class SemanticOpsService:
             source_version=source_ver,
         )
         pending_snapshot = records_missing_results(self.dp_conn, snapshot_rows, resolved)
-        estimated_cost_micros = sum(
-            usd_to_micros_ceil(
-                estimate_worst_case_record_cost_usd(
-                    p.payload,
-                    resolved.prompt_text,
-                    resolved.inference_config,
-                    resolved.max_cost_per_token_usd,
-                    per_request_overhead_tokens=resolved.per_request_overhead_tokens,
-                    bound_safety_multiplier=resolved.bound_safety_multiplier,
-                )
-            )
-            for p in pending_snapshot
+        estimated_cost = micros_to_usd(
+            sum(resolved.reserve_micros(p.payload) for p in pending_snapshot)
         )
-        estimated_cost = micros_to_usd(estimated_cost_micros)
 
         attempt = ExecutionAttempt(
             attempt_id=f"att_{uuid.uuid4().hex[:12]}",
@@ -1228,7 +1246,34 @@ class SemanticOpsService:
             claim_generation=claim_generation if claim_generation is not None else 0,
             started_at=utc_now(),
         )
-        # Initialize RUNNING attempt with 0 reserved; each chunk reserves atomically.
+
+        def mark_failed() -> None:
+            sqlite_cp.update_execution_intent_status(
+                self.cp_conn,
+                intent_id,
+                "FAILED",
+                expected_worker_id=worker_id,
+                expected_claim_generation=claim_generation,
+            )
+
+        def renew_lease() -> None:
+            if worker_id is not None and claim_generation is not None:
+                sqlite_cp.renew_execution_intent_lease(
+                    self.cp_conn,
+                    intent_id,
+                    worker_id=worker_id,
+                    claim_generation=claim_generation,
+                    lease_seconds=lease_seconds,
+                )
+
+        def pending_chunks() -> Iterator[tuple[PendingRecord, ...]]:
+            yield from batched(pending_snapshot, chunk_size)
+            # Read live data only after every snapshot chunk has been committed.
+            live_rows = self._live_rows(manifest)
+            catchup = records_missing_results(self.dp_conn, live_rows, resolved)
+            yield from batched(catchup, chunk_size)
+
+        # Start with zero reserved. Each chunk reserves independently.
         ok_init, _ = sqlite_cp.create_attempt_and_reserve_budget(
             self.cp_conn,
             attempt,
@@ -1237,43 +1282,21 @@ class SemanticOpsService:
             expected_claim_generation=claim_generation,
         )
         if not ok_init:
-            sqlite_cp.update_execution_intent_status(
-                self.cp_conn,
-                intent.intent_id,
-                "FAILED",
-                expected_worker_id=worker_id,
-                expected_claim_generation=claim_generation,
-            )
+            mark_failed()
             return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
 
-        def _process_pending_chunks(items: list[Any], *, start_chunk_idx: int) -> tuple[bool, int]:
-            chunk_idx = start_chunk_idx
-            for i in range(0, len(items), chunk_size):
-                if fenced:
-                    assert worker_id is not None and claim_generation is not None
-                    sqlite_cp.renew_execution_intent_lease(
-                        self.cp_conn,
-                        intent.intent_id,
-                        worker_id=worker_id,
-                        claim_generation=claim_generation,
-                        lease_seconds=lease_seconds,
-                    )
-                chunk = items[i : i + chunk_size]
-                item_reserves_micros = [
-                    usd_to_micros_ceil(
-                        estimate_worst_case_record_cost_usd(
-                            p.payload,
-                            resolved.prompt_text,
-                            resolved.inference_config,
-                            resolved.max_cost_per_token_usd,
-                            per_request_overhead_tokens=resolved.per_request_overhead_tokens,
-                            bound_safety_multiplier=resolved.bound_safety_multiplier,
-                        )
-                    )
-                    for p in chunk
-                ]
-                chunk_reserve_micros = sum(item_reserves_micros)
-                chunk_reserve = micros_to_usd(chunk_reserve_micros)
+        finalize = partial(
+            sqlite_cp.finalize_execution_attempt,
+            self.cp_conn,
+            attempt.attempt_id,
+            expected_worker_id=worker_id,
+            expected_claim_generation=claim_generation,
+        )
+        try:
+            for chunk_idx, chunk in enumerate(pending_chunks()):
+                renew_lease()
+                item_reserves_micros = [resolved.reserve_micros(p.payload) for p in chunk]
+                chunk_reserve = micros_to_usd(sum(item_reserves_micros))
                 reserved_ok, remaining = sqlite_cp.reserve_additional_chunk_budget(
                     self.cp_conn,
                     attempt_id=attempt.attempt_id,
@@ -1283,55 +1306,41 @@ class SemanticOpsService:
                     expected_claim_generation=claim_generation,
                 )
                 if not reserved_ok:
-                    sqlite_cp.finalize_execution_attempt(
-                        self.cp_conn,
-                        attempt.attempt_id,
+                    finalize(
                         state=AttemptState.BUDGET_EXHAUSTED,
                         error_message=(
                             f"Chunk budget ${chunk_reserve:.6f} exceeds remaining ${remaining:.6f}"
                         ),
-                        expected_worker_id=worker_id,
-                        expected_claim_generation=claim_generation,
                     )
-                    sqlite_cp.update_execution_intent_status(
-                        self.cp_conn,
-                        intent.intent_id,
-                        "FAILED",
-                        expected_worker_id=worker_id,
-                        expected_claim_generation=claim_generation,
-                    )
-                    return False, chunk_idx
+                    mark_failed()
+                    return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
 
-                settlement_key = f"mat_chunk_{chunk_idx}"
+                settle = partial(
+                    sqlite_cp.settle_chunk_budget,
+                    self.cp_conn,
+                    attempt_id=attempt.attempt_id,
+                    released_reserve_usd=chunk_reserve,
+                    settlement_key=f"mat_chunk_{chunk_idx}",
+                    expected_worker_id=worker_id,
+                    expected_claim_generation=claim_generation,
+                )
                 outcomes: list[InferenceOutcome] = []
-                confirmed_chunk_micros = 0
-                in_flight_idx: int | None = None
-                chunk_settled = False
+                confirmed_micros = uncertain_micros = 0
                 try:
-                    for item_i, p in enumerate(chunk):
-                        in_flight_idx = item_i
+                    for p, reserve in zip(chunk, item_reserves_micros, strict=True):
+                        uncertain_micros = reserve
                         res = infer(
                             str(p.payload.get("text") or ""),
                             str(p.payload.get("language") or "en"),
                             resolved.prompt_text,
                             resolved.inference_config,
                         )
-                        in_flight_idx = None
-                        confirmed_chunk_micros += usd_to_micros_ceil(res.cost_usd)
-                        outcomes.append(
-                            InferenceOutcome(
-                                input_record_id=p.record_id,
-                                input_revision=p.input_revision,
-                                output=res.output,
-                                error_code=res.error_code,
-                                cost_usd=res.cost_usd,
-                                tokens=res.prompt_tokens + res.completion_tokens,
-                            )
-                        )
+                        uncertain_micros = 0
+                        confirmed_micros += usd_to_micros_ceil(res.cost_usd)
+                        outcomes.append(p.outcome(res))
                     if faults is not None and faults.on_before_write_results is not None:
                         faults.on_before_write_results(chunk_idx)
-                    if fenced:
-                        assert worker_id is not None and claim_generation is not None
+                    if worker_id is not None and claim_generation is not None:
                         sqlite_cp.assert_execution_intent_ownership(
                             self.cp_conn,
                             intent.intent_id,
@@ -1344,120 +1353,38 @@ class SemanticOpsService:
                         release=resolved,
                         execution_attempt_id=attempt.attempt_id,
                     )
-                    sqlite_cp.settle_chunk_budget(
-                        self.cp_conn,
-                        attempt_id=attempt.attempt_id,
-                        released_reserve_usd=chunk_reserve,
-                        actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
-                        uncertain_spend_usd=0.0,
-                        settlement_key=settlement_key,
-                        expected_worker_id=worker_id,
-                        expected_claim_generation=claim_generation,
-                    )
-                    chunk_settled = True
-                except StaleOwnershipError:
-                    raise
-                except CostBoundViolationError:
+                    settle(actual_chunk_spend_usd=micros_to_usd(confirmed_micros))
+                except (StaleOwnershipError, CostBoundViolationError):
                     raise
                 except Exception:
-                    if not chunk_settled:
-                        uncertain_micros = (
-                            item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
+                    with suppress(CostBoundViolationError, StaleOwnershipError):
+                        settle(
+                            actual_chunk_spend_usd=micros_to_usd(confirmed_micros),
+                            uncertain_spend_usd=micros_to_usd(uncertain_micros),
                         )
-                        try:
-                            sqlite_cp.settle_chunk_budget(
-                                self.cp_conn,
-                                attempt_id=attempt.attempt_id,
-                                released_reserve_usd=chunk_reserve,
-                                actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
-                                uncertain_spend_usd=micros_to_usd(uncertain_micros),
-                                settlement_key=settlement_key,
-                                expected_worker_id=worker_id,
-                                expected_claim_generation=claim_generation,
-                            )
-                        except (CostBoundViolationError, StaleOwnershipError):
-                            pass
                     raise
 
-                chunk_idx += 1
-                if faults is not None and faults.on_after_chunk is not None:
-                    faults.on_after_chunk(chunk_idx)
-                if (
-                    faults is not None
-                    and faults.crash_after_chunks is not None
-                    and chunk_idx >= faults.crash_after_chunks
-                ):
-                    raise SimulatedCrashError(
-                        f"Simulated crash after chunk {chunk_idx} during {attempt.attempt_id}"
-                    )
-            return True, chunk_idx
+                completed = chunk_idx + 1
+                if faults is not None:
+                    if faults.on_after_chunk is not None:
+                        faults.on_after_chunk(completed)
+                    if (
+                        faults.crash_after_chunks is not None
+                        and completed >= faults.crash_after_chunks
+                    ):
+                        raise SimulatedCrashError(
+                            f"Simulated crash after chunk {completed} during {attempt.attempt_id}"
+                        )
 
-        try:
-            # 1. Chunked materialisation over pinned snapshot.
-            ok_snap, next_chunk = _process_pending_chunks(pending_snapshot, start_chunk_idx=0)
-            if not ok_snap:
-                return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
-
-            # 2. Chunked pre-publication catch-up pass over live source rows (also budgeted).
-            live_rows = duckdb_dp.load_live_source_rows(
-                self.dp_conn,
-                source_table=manifest.source_table,
-                source_record_id=manifest.source_record_id,
-                input_fields=manifest.input_fields,
-                deletion_semantics=manifest.deletion_semantics,
-            )
-            pending_catchup = records_missing_results(self.dp_conn, live_rows, resolved)
-            if pending_catchup:
-                ok_catchup, _ = _process_pending_chunks(pending_catchup, start_chunk_idx=next_chunk)
-                if not ok_catchup:
-                    return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
-
-            # 3. Post-attempt erasure sweep & coverage verification using frozen manifest fields.
             duckdb_dp.sweep_erased_results(self.dp_conn)
-            live_after = duckdb_dp.load_live_source_rows(
-                self.dp_conn,
-                source_table=manifest.source_table,
-                source_record_id=manifest.source_record_id,
-                input_fields=manifest.input_fields,
-                deletion_semantics=manifest.deletion_semantics,
-            )
-            committed_keys = duckdb_dp.get_committed_result_keys(
-                self.dp_conn, resolved.transformation_id, resolved.release_id
-            )
-            covered = sum(
-                1
-                for r in live_after
-                if (r.record_id, compute_input_revision(r.payload, manifest.input_fields))
-                in committed_keys
-            )
-            total_live = len(live_after)
-            missing_ratio = ((total_live - covered) / total_live) if total_live > 0 else 0.0
-            if missing_ratio > plan.coverage_tolerance:
-                raise ValidationPolicyError(
-                    f"Coverage check failed: missing ratio {missing_ratio:.4f} > "
-                    f"tolerance {plan.coverage_tolerance:.4f}"
-                )
+            live_after = self._live_rows(manifest)
+            covered = self._check_coverage(live_after, manifest, plan.coverage_tolerance)
 
-            sqlite_cp.finalize_execution_attempt(
-                self.cp_conn,
-                attempt.attempt_id,
-                state=AttemptState.SUCCEEDED,
-                expected_worker_id=worker_id,
-                expected_claim_generation=claim_generation,
-            )
-            if fenced:
-                assert worker_id is not None and claim_generation is not None
-                sqlite_cp.renew_execution_intent_lease(
-                    self.cp_conn,
-                    intent.intent_id,
-                    worker_id=worker_id,
-                    claim_generation=claim_generation,
-                    lease_seconds=lease_seconds,
-                )
+            finalize(state=AttemptState.SUCCEEDED)
+            if worker_id is not None and claim_generation is not None:
+                renew_lease()
             else:
-                sqlite_cp.update_execution_intent_status(
-                    self.cp_conn, intent.intent_id, "COMPLETED"
-                )
+                sqlite_cp.update_execution_intent_status(self.cp_conn, intent_id, "COMPLETED")
             self._audit(
                 transformation_id=resolved.transformation_id,
                 event_type="MATERIALISATION_SUCCEEDED",
@@ -1467,33 +1394,61 @@ class SemanticOpsService:
                     "release_id": resolved.release_id,
                     "snapshot_ref": snapshot_ref,
                     "covered": covered,
-                    "total_live": total_live,
+                    "total_live": len(live_after),
                 },
             )
         except StaleOwnershipError:
             raise
         except Exception as exc:
-            try:
-                sqlite_cp.finalize_execution_attempt(
-                    self.cp_conn,
-                    attempt.attempt_id,
-                    state=AttemptState.FAILED,
-                    error_message=str(exc),
-                    expected_worker_id=worker_id,
-                    expected_claim_generation=claim_generation,
-                )
-                sqlite_cp.update_execution_intent_status(
-                    self.cp_conn,
-                    intent.intent_id,
-                    "FAILED",
-                    expected_worker_id=worker_id,
-                    expected_claim_generation=claim_generation,
-                )
-            except StaleOwnershipError:
-                pass
+            with suppress(StaleOwnershipError):
+                finalize(state=AttemptState.FAILED, error_message=str(exc))
+                mark_failed()
             raise
 
         return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
+
+    def _prepare_publication(
+        self,
+        actor: ActorContext,
+        manifest: TransformationManifest,
+        auth: Authorisation,
+        expected_generation: int,
+        *,
+        attempt: ExecutionAttempt | None = None,
+    ) -> PublicationRecord:
+        """Persist the pending intent before writing the corresponding history row."""
+        intent = PublicationIntent(
+            publication_id=f"pub_{uuid.uuid4().hex[:12]}",
+            transformation_id=manifest.transformation_id,
+            release_id=manifest.release_id,
+            authorisation_id=auth.authorisation_id,
+            authorisation_kind=auth.kind,
+            execution_plan_id=auth.execution_plan_id,
+            execution_attempt_id=attempt.attempt_id if attempt else None,
+            expected_generation=expected_generation,
+            created_by=actor.user_id,
+            created_at=utc_now(),
+        )
+        sqlite_cp.create_publication_intent(self.cp_conn, intent)
+        if attempt is None:
+            snapshot = f"source_version:{duckdb_dp.get_latest_source_version(self.dp_conn)}"
+        else:
+            snapshot = attempt.source_snapshot_ref or "source_version:0"
+        return PublicationRecord(
+            publication_id=intent.publication_id,
+            transformation_id=intent.transformation_id,
+            generation=expected_generation + 1,
+            previous_generation=expected_generation,
+            release_id=intent.release_id,
+            manifest_json=manifest.model_dump_json(),
+            authorisation_id=intent.authorisation_id,
+            authorisation_kind=intent.authorisation_kind,
+            execution_plan_id=intent.execution_plan_id,
+            execution_attempt_id=intent.execution_attempt_id,
+            source_snapshot_ref=snapshot,
+            published_by=actor.user_id,
+            published_at=utc_now(),
+        )
 
     def publish_attempt(
         self,
@@ -1507,15 +1462,17 @@ class SemanticOpsService:
         """Create durable publication_intent, commit conditionally to DP, and regenerate view."""
         _require_role(actor, {Role.OPERATOR, Role.REVIEWER, Role.EXECUTION}, "publish_attempt")
         attempt = sqlite_cp.get_execution_attempt(self.cp_conn, attempt_id)
-        fenced = worker_id is not None and claim_generation is not None
-        if fenced:
-            assert worker_id is not None and claim_generation is not None
-            sqlite_cp.assert_execution_intent_ownership(
-                self.cp_conn,
-                attempt.execution_intent_id,
-                worker_id=worker_id,
-                claim_generation=claim_generation,
-            )
+
+        def check_ownership() -> None:
+            if worker_id is not None and claim_generation is not None:
+                sqlite_cp.assert_execution_intent_ownership(
+                    self.cp_conn,
+                    attempt.execution_intent_id,
+                    worker_id=worker_id,
+                    claim_generation=claim_generation,
+                )
+
+        check_ownership()
         if attempt.state != AttemptState.SUCCEEDED:
             raise StateTransitionError(
                 f"Cannot publish attempt {attempt_id} in state {attempt.state.value}"
@@ -1539,57 +1496,13 @@ class SemanticOpsService:
                 f"but data plane is at {current_gen}"
             )
 
-        if fenced:
-            assert worker_id is not None and claim_generation is not None
-            sqlite_cp.assert_execution_intent_ownership(
-                self.cp_conn,
-                attempt.execution_intent_id,
-                worker_id=worker_id,
-                claim_generation=claim_generation,
-            )
-
-        publication_id = f"pub_{uuid.uuid4().hex[:12]}"
-        pub_intent = PublicationIntent(
-            publication_id=publication_id,
-            transformation_id=manifest.transformation_id,
-            release_id=manifest.release_id,
-            authorisation_id=auth.authorisation_id,
-            authorisation_kind=AuthorisationKind.PUBLISH_NEW_RELEASE,
-            execution_plan_id=plan.plan_id,
-            execution_attempt_id=attempt.attempt_id,
-            expected_generation=current_gen,
-            status="PENDING",
-            created_by=actor.user_id,
-            created_at=utc_now(),
-        )
-        sqlite_cp.create_publication_intent(self.cp_conn, pub_intent)
-
-        pub_record = PublicationRecord(
-            publication_id=publication_id,
-            transformation_id=manifest.transformation_id,
-            generation=current_gen + 1,
-            previous_generation=current_gen,
-            release_id=manifest.release_id,
-            manifest_json=manifest.model_dump_json(),
-            authorisation_id=auth.authorisation_id,
-            authorisation_kind=AuthorisationKind.PUBLISH_NEW_RELEASE,
-            execution_plan_id=plan.plan_id,
-            execution_attempt_id=attempt.attempt_id,
-            source_snapshot_ref=attempt.source_snapshot_ref or "source_version:0",
-            published_by=actor.user_id,
-            published_at=utc_now(),
-        )
+        check_ownership()
+        pub_record = self._prepare_publication(actor, manifest, auth, current_gen, attempt=attempt)
+        publication_id = pub_record.publication_id
         try:
             if faults is not None and faults.fail_before_publication_write:
                 raise SimulatedCrashError("Simulated transient failure before publication write")
-            if fenced:
-                assert worker_id is not None and claim_generation is not None
-                sqlite_cp.assert_execution_intent_ownership(
-                    self.cp_conn,
-                    attempt.execution_intent_id,
-                    worker_id=worker_id,
-                    claim_generation=claim_generation,
-                )
+            check_ownership()
             committed = duckdb_dp.commit_publication(self.dp_conn, pub_record)
             # Regenerate view from the newly published frozen manifest.
             duckdb_dp.ensure_current_results_view(self.dp_conn, manifest)
@@ -1642,25 +1555,22 @@ class SemanticOpsService:
                     latest_pub.manifest_json
                 )
                 duckdb_dp.ensure_current_results_view(self.dp_conn, latest_manifest)
-            sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, "CONFIRMED")
-            self._audit(
-                transformation_id=intent.transformation_id,
-                event_type="PUBLICATION_RECONCILED_CONFIRMED",
-                actor=actor,
-                object_id=publication_id,
-                details={"committed_generation": found.generation},
+            new_status = "CONFIRMED"
+            details = {"committed_generation": found.generation}
+        else:
+            current_gen = duckdb_dp.get_current_generation(self.dp_conn, intent.transformation_id)
+            new_status = (
+                "FAILED" if current_gen == intent.expected_generation else "SUPERSEDED_STALE"
             )
-            return sqlite_cp.get_publication_intent(self.cp_conn, publication_id)
+            details = {"current_generation": current_gen}
 
-        current_gen = duckdb_dp.get_current_generation(self.dp_conn, intent.transformation_id)
-        new_status = "FAILED" if current_gen == intent.expected_generation else "SUPERSEDED_STALE"
         sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, new_status)
         self._audit(
             transformation_id=intent.transformation_id,
             event_type=f"PUBLICATION_RECONCILED_{new_status}",
             actor=actor,
             object_id=publication_id,
-            details={"current_generation": current_gen},
+            details=details,
         )
         return sqlite_cp.get_publication_intent(self.cp_conn, publication_id)
 
@@ -1727,26 +1637,8 @@ class SemanticOpsService:
         sqlite_cp.save_authorisation(self.cp_conn, auth)
 
         # Catch up any live revisions modified since target release using a tracked production run.
-        resolved = resolve_published_release(self.dp_conn, transformation_id).model_copy(
-            update={
-                "release_id": target_manifest.release_id,
-                "prompt_text": target_manifest.prompt_text,
-                "inference_config": target_manifest.inference_config,
-                "source_table": target_manifest.source_table,
-                "source_record_id": target_manifest.source_record_id,
-                "input_fields": target_manifest.input_fields,
-                "deletion_semantics": target_manifest.deletion_semantics,
-                "max_result_retries": target_manifest.max_result_retries,
-                "production_execution_policy": target_manifest.production_execution_policy,
-            }
-        )
-        live_rows = duckdb_dp.load_live_source_rows(
-            self.dp_conn,
-            source_table=target_manifest.source_table,
-            source_record_id=target_manifest.source_record_id,
-            input_fields=target_manifest.input_fields,
-            deletion_semantics=target_manifest.deletion_semantics,
-        )
+        resolved = ResolvedRelease.from_manifest(target_manifest)
+        live_rows = self._live_rows(target_manifest)
         missing = records_missing_results(self.dp_conn, live_rows, resolved)
         if missing:
             guard = begin_production_run(self.dp_conn, resolved)
@@ -1759,69 +1651,22 @@ class SemanticOpsService:
                     config=target_manifest.inference_config,
                 )
                 guard.record_spend(res.cost_usd)
-                outcomes.append(
-                    InferenceOutcome(
-                        input_record_id=item.record_id,
-                        input_revision=item.input_revision,
-                        output=res.output,
-                        error_code=res.error_code,
-                        cost_usd=res.cost_usd,
-                        tokens=res.prompt_tokens + res.completion_tokens,
-                    )
-                )
+                outcomes.append(item.outcome(res))
             write_results(
                 self.dp_conn, outcomes, release=resolved, execution_attempt_id=guard.run_id
             )
             guard.finish()
 
         duckdb_dp.sweep_erased_results(self.dp_conn)
-        committed_keys = duckdb_dp.get_committed_result_keys(
-            self.dp_conn, transformation_id, target_release_id
+        self._check_coverage(
+            live_rows,
+            target_manifest,
+            target_manifest.coverage_tolerance,
+            label="Rollback coverage",
         )
-        covered = sum(
-            1
-            for r in live_rows
-            if (r.record_id, compute_input_revision(r.payload, target_manifest.input_fields))
-            in committed_keys
-        )
-        missing_ratio = ((len(live_rows) - covered) / len(live_rows)) if len(live_rows) > 0 else 0.0
-        if missing_ratio > target_manifest.coverage_tolerance:
-            raise ValidationPolicyError(
-                f"Rollback coverage check failed: missing ratio {missing_ratio:.4f} > "
-                f"tolerance {target_manifest.coverage_tolerance:.4f}"
-            )
 
-        publication_id = f"pub_{uuid.uuid4().hex[:12]}"
-        sqlite_cp.create_publication_intent(
-            self.cp_conn,
-            PublicationIntent(
-                publication_id=publication_id,
-                transformation_id=transformation_id,
-                release_id=target_release_id,
-                authorisation_id=auth.authorisation_id,
-                authorisation_kind=AuthorisationKind.ROLLBACK,
-                expected_generation=expected_generation,
-                status="PENDING",
-                created_by=actor.user_id,
-                created_at=utc_now(),
-            ),
-        )
-        source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
-        pub_record = PublicationRecord(
-            publication_id=publication_id,
-            transformation_id=transformation_id,
-            generation=expected_generation + 1,
-            previous_generation=expected_generation,
-            release_id=target_release_id,
-            manifest_json=target_manifest.model_dump_json(),
-            authorisation_id=auth.authorisation_id,
-            authorisation_kind=AuthorisationKind.ROLLBACK,
-            execution_plan_id=None,
-            execution_attempt_id=None,
-            source_snapshot_ref=f"source_version:{source_ver}",
-            published_by=actor.user_id,
-            published_at=utc_now(),
-        )
+        pub_record = self._prepare_publication(actor, target_manifest, auth, expected_generation)
+        publication_id = pub_record.publication_id
         committed = duckdb_dp.commit_publication(self.dp_conn, pub_record)
         duckdb_dp.ensure_current_results_view(self.dp_conn, target_manifest)
         sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, "CONFIRMED")

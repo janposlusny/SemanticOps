@@ -12,11 +12,12 @@
 
 ## Verification Commands
 
+Git hooks (ruff, file hygiene, gitleaks secret scan) run on every commit via prek. Install them once per clone with `uv run prek install`. Never bypass them with `--no-verify`.
+
 Run after every meaningful change:
 
 ```bash
-uv run ruff check .
-uv run ruff format --check .
+uv run prek run --all-files
 uv run mypy src tests examples
 uv run pytest -v
 uv run semanticops demo

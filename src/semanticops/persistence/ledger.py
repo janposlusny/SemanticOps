@@ -9,41 +9,25 @@ import duckdb
 
 from semanticops.domain.models import CostBoundViolationError, utc_now
 from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
+from semanticops.sql import ledger as sql
 
 Connection = sqlite3.Connection | duckdb.DuckDBPyConnection
 
 
 def init_ledger(conn: Connection) -> None:
     local = isinstance(conn, sqlite3.Connection)
-    reference = "REFERENCES execution_attempts(attempt_id)" if local else ""
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS chunk_events (
-            owner_id TEXT NOT NULL {reference},
-            settlement_key TEXT NOT NULL,
-            event_type TEXT NOT NULL CHECK (event_type IN ('SETTLED', 'VERIFIED')),
-            released_reserve_micros BIGINT NOT NULL CHECK (released_reserve_micros >= 0),
-            confirmed_spend_micros BIGINT NOT NULL CHECK (confirmed_spend_micros >= 0),
-            uncertain_spend_micros BIGINT NOT NULL CHECK (uncertain_spend_micros >= 0),
-            cost_bound_violated BOOLEAN NOT NULL,
-            settled_at TEXT NOT NULL,
-            PRIMARY KEY (owner_id, settlement_key, event_type)
-        )
-    """)
+    reference = "REFERENCES execution_attempts (attempt_id)" if local else ""
+    conn.execute(sql["create_ledger"].format(reference=reference))
     # Old rows already contributed to balances. Import only the last known event.
     if local:
         legacy, owner = "attempt_chunk_settlements", "attempt_id"
-        tables = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+        tables = sql["sqlite_legacy"]
     else:
         legacy, owner = "production_chunk_settlements", "run_id"
-        tables = "SELECT table_name FROM information_schema.tables WHERE table_name = ?"
+        tables = sql["duckdb_legacy"]
     if conn.execute(tables, (legacy,)).fetchone():
-        conn.execute(f"""
-            INSERT INTO chunk_events
-            SELECT {owner}, settlement_key, CASE WHEN reconciled THEN 'VERIFIED' ELSE 'SETTLED' END,
-                   released_reserve_micros, confirmed_spend_micros, uncertain_spend_micros,
-                   cost_bound_violated, settled_at FROM {legacy}
-        """)
-        conn.execute(f"DROP TABLE {legacy}")
+        conn.execute(sql["copy_legacy"].format(owner=owner, legacy=legacy))
+        conn.execute(sql["drop_legacy"].format(legacy=legacy))
 
 
 def record_chunk(
@@ -58,15 +42,7 @@ def record_chunk(
     """Append usage or a verified replacement. Raise the returned error only after commit."""
     verifying = reserve_usd is None
     key = key if key is not None else uuid.uuid4().hex
-    previous = conn.execute(
-        """
-        SELECT event_type, released_reserve_micros, confirmed_spend_micros,
-               uncertain_spend_micros, cost_bound_violated
-        FROM chunk_events WHERE owner_id = ? AND settlement_key = ?
-        ORDER BY event_type = 'VERIFIED' DESC LIMIT 1
-        """,
-        (owner_id, key),
-    ).fetchone()
+    previous = conn.execute(sql["prior_event"], (owner_id, key)).fetchone()
     confirmed = usd_to_micros_ceil(confirmed_usd)
     uncertain = usd_to_micros_ceil(uncertain_usd)
     old_confirmed = old_uncertain = 0
@@ -88,7 +64,7 @@ def record_chunk(
     now = utc_now().isoformat()
     overrun = confirmed + uncertain > reserved
     conn.execute(
-        "INSERT INTO chunk_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        sql["append_event"],
         (
             owner_id,
             key,
@@ -107,16 +83,7 @@ def record_chunk(
     )
     release = 0 if verifying else reserved
     row = conn.execute(
-        f"""
-        UPDATE {table}
-        SET reserved_budget_micros = CASE WHEN reserved_budget_micros > ?
-                THEN reserved_budget_micros - ? ELSE 0 END,
-            confirmed_spend_micros = confirmed_spend_micros + ?,
-            uncertain_spend_micros = uncertain_spend_micros + ?,
-            cost_bound_violated = cost_bound_violated OR ?,
-            cost_bound_violated_at = COALESCE(?, cost_bound_violated_at)
-        WHERE {pk} = ? RETURNING {pk}
-        """,
+        sql["update_balance"].format(table=table, pk=pk),
         (
             release,
             release,

@@ -185,7 +185,7 @@ class SemanticOpsService:
             duckdb_dp.init_dp_schema(self.dp_conn)
         else:
             self.dp_conn = dp_conn
-            self.dp_conn.execute("SET TimeZone = 'UTC'")
+            duckdb_dp.set_utc(self.dp_conn)
         self.datasets_dir = datasets_dir
         self.mlflow_dir = mlflow_dir
         self.acceptance_lease_seconds = acceptance_lease_seconds

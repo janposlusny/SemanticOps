@@ -27,3 +27,18 @@ repos:
         entry: uv run ruff format
         language: system
         types: [python]
+      - id: sqlfluff-sqlite
+        name: SQLFluff (SQLite)
+        entry: uv run sqlfluff lint --dialect sqlite
+        language: system
+        files: ^src/semanticops/sql/(sqlite/.*|ledger)\.sql$
+      - id: sqlfluff-duckdb
+        name: SQLFluff (DuckDB)
+        entry: uv run sqlfluff lint --dialect duckdb
+        language: system
+        files: ^src/semanticops/sql/(duckdb/.*|ledger)\.sql$
+      - id: sqlfluff-databricks
+        name: SQLFluff (Databricks)
+        entry: uv run sqlfluff lint --dialect databricks
+        language: system
+        files: ^src/semanticops/sql/databricks/.*\.sql$

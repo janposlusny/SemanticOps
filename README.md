@@ -110,6 +110,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
+uv run prek install                # once per development checkout
 uv run semanticops demo             # the happy path: edit -> evaluate -> approve -> reprocess -> publish
 uv run semanticops demo --failures  # crashes, retries, mid-run deletions, budget exhaustion, rollback
 uv run semanticops ui               # minimal Streamlit stakeholder and reviewer screens
@@ -147,6 +148,7 @@ src/semanticops/
   services/         governed workflow: submit, approve, materialise, publish, rollback
   pipeline/         the small library existing pipelines integrate with
   persistence/      SQLite control plane, DuckDB data plane
+  sql/              named queries, schema and dialect-specific revision expressions
   inference/        deterministic local classifier
   ui/               Streamlit screens
 examples/           an existing pipeline before and after onboarding

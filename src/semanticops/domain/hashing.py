@@ -16,6 +16,7 @@ from semanticops.domain.models import (
     TransformationManifest,
 )
 from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
+from semanticops.sql import databricks_revision, duckdb, duckdb_revision, identifier
 
 
 def estimate_worst_case_record_cost_usd(
@@ -81,67 +82,26 @@ def compute_input_revision(record: Mapping[str, Any], input_fields: Sequence[Fie
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _revision_sql(
+    fields: Sequence[FieldSpec], alias: str, expressions: dict[str, str], separator: str
+) -> str:
+    """Assemble v1 fields in contract order, using each engine's UTF-8 byte length."""
+    alias = identifier(alias)
+    parts = ["'v1|'"]
+    for field in fields:
+        col = f"{alias}.{field.name}"
+        kind = "scalar" if field.type in ("string", "int") else field.type
+        value = expressions[kind].format(col=col)
+        parts.append(expressions["field"].format(col=col, expr=value))
+    return expressions["digest"].format(segments=separator.join(parts))
+
+
 def duckdb_revision_sql(input_fields: Sequence[FieldSpec], table_alias: str = "src") -> str:
-    """Generate DuckDB SQL expression matching compute_input_revision byte-for-byte.
-
-    Uses DuckDB's strlen(VARCHAR) which returns UTF-8 byte length (ADR-0008).
-    """
-    segments: list[str] = ["'v1|'"]
-    for spec in input_fields:
-        col = f"{table_alias}.{spec.name}"
-        if spec.type == "string":
-            expr = f"CAST({col} AS VARCHAR)"
-        elif spec.type == "int":
-            expr = f"CAST({col} AS VARCHAR)"
-        elif spec.type == "bool":
-            expr = f"CASE WHEN {col} THEN 'true' ELSE 'false' END"
-        elif spec.type == "timestamp":
-            expr = (
-                f"CASE WHEN typeof({col}) = 'TIMESTAMP WITH TIME ZONE' "
-                f"THEN strftime(timezone('UTC', {col}), '%Y-%m-%dT%H:%M:%S.%fZ') "
-                f"ELSE strftime({col}, '%Y-%m-%dT%H:%M:%S.%fZ') END"
-            )
-        else:
-            raise ValueError(f"Unsupported field type: {spec.type}")
-
-        segments.append(
-            f"CASE WHEN {col} IS NULL THEN 'N;' "
-            f"ELSE 'V' || strlen({expr}) || ':' || ({expr}) || ';' END"
-        )
-    concat_expr = " || ".join(segments)
-    return f"sha256({concat_expr})"
+    return _revision_sql(input_fields, table_alias, duckdb_revision, " || ")
 
 
 def databricks_revision_sql(input_fields: Sequence[FieldSpec], table_alias: str = "src") -> str:
-    """Generate Databricks SQL expression matching compute_input_revision byte-for-byte.
-
-    Uses Databricks SQL octet_length(STRING) (UTF-8 byte length) and sha2(..., 256).
-    """
-    segments: list[str] = ["'v1|'"]
-    for spec in input_fields:
-        col = f"{table_alias}.{spec.name}"
-        if spec.type == "string":
-            expr = f"CAST({col} AS STRING)"
-        elif spec.type == "int":
-            expr = f"CAST({col} AS STRING)"
-        elif spec.type == "bool":
-            expr = f"CASE WHEN {col} THEN 'true' ELSE 'false' END"
-        elif spec.type == "timestamp":
-            expr = (
-                f"CASE WHEN typeof({col}) = 'timestamp_ntz' "
-                f"THEN date_format({col}, \"yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'\") "
-                "ELSE date_format("
-                f"convert_timezone('UTC', {col}), \"yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'\") "
-                f"END"
-            )
-        else:
-            raise ValueError(f"Unsupported field type: {spec.type}")
-
-        segments.append(
-            f"CASE WHEN {col} IS NULL THEN 'N;' "
-            f"ELSE concat('V', octet_length({expr}), ':', {expr}, ';') END"
-        )
-    return f"sha2(concat({', '.join(segments)}), 256)"
+    return _revision_sql(input_fields, table_alias, databricks_revision, ", ")
 
 
 def duckdb_deletion_where_sql(
@@ -151,7 +111,7 @@ def duckdb_deletion_where_sql(
     if deletion_semantics.mode == "hard_delete":
         return ""
     if deletion_semantics.mode == "soft_delete":
-        col = f"{table_alias}.{deletion_semantics.column}"
+        col = f"{identifier(table_alias)}.{deletion_semantics.column}"
         if deletion_semantics.active_when == "is_null":
             return f"WHERE {col} IS NULL"
         if deletion_semantics.active_when == "is_false":
@@ -161,56 +121,19 @@ def duckdb_deletion_where_sql(
 
 def current_results_view_name(transformation_id: str) -> str:
     """Return canonical per-transformation view name."""
-    return f"v_{transformation_id}_current_results"
+    return f"v_{identifier(transformation_id)}_current_results"
 
 
 def build_duckdb_current_results_view_sql(
     spec: TransformationContract | TransformationManifest,
 ) -> str:
     """Build DuckDB DDL for v_<transformation_id>_current_results (ADR-0002 & ADR-0008)."""
-    view_name = current_results_view_name(spec.transformation_id)
-    rev_sql = duckdb_revision_sql(spec.input_fields, table_alias="src")
-    where_sql = duckdb_deletion_where_sql(spec.deletion_semantics, table_alias="src")
-    return f"""
-CREATE OR REPLACE VIEW {view_name} AS
-WITH current_pub AS (
-    SELECT transformation_id, release_id, generation, published_at
-    FROM publication_history
-    WHERE transformation_id = '{spec.transformation_id}'
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY transformation_id ORDER BY generation DESC) = 1
-),
-source_with_rev AS (
-    SELECT
-        src.{spec.source_record_id} AS input_record_id,
-        {rev_sql} AS input_revision
-    FROM {spec.source_table} src
-    {where_sql}
-)
-SELECT
-    p.transformation_id,
-    p.generation,
-    p.release_id,
-    s.input_record_id,
-    s.input_revision,
-    r.result_json,
-    r.execution_attempt_id,
-    r.processed_at,
-    f.last_error_code AS failure_error_code,
-    CASE
-        WHEN r.result_json IS NOT NULL THEN 'READY'
-        WHEN f.retry_count >= {spec.max_result_retries} THEN 'FAILED'
-        ELSE 'PENDING'
-    END AS result_status
-FROM current_pub p
-CROSS JOIN source_with_rev s
-LEFT JOIN results r
-    ON r.transformation_id = p.transformation_id
-   AND r.input_record_id = s.input_record_id
-   AND r.input_revision = s.input_revision
-   AND r.release_id = p.release_id
-LEFT JOIN result_failures f
-    ON f.transformation_id = p.transformation_id
-   AND f.input_record_id = s.input_record_id
-   AND f.input_revision = s.input_revision
-   AND f.release_id = p.release_id;
-""".strip()
+    return duckdb["current_results_view"].format(
+        view_name=current_results_view_name(spec.transformation_id),
+        transformation_id=spec.transformation_id,
+        source_table=identifier(spec.source_table),
+        source_record_id=identifier(spec.source_record_id),
+        max_result_retries=spec.max_result_retries,
+        rev_sql=duckdb_revision_sql(spec.input_fields),
+        where_sql=duckdb_deletion_where_sql(spec.deletion_semantics),
+    )

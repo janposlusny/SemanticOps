@@ -1,0 +1,15 @@
+[sqlfluff]
+dialect = sqlite
+templater = placeholder
+rules = CP01, LT01, LT12, CV01, CV02, CV03, CV04, CV05, CV10
+large_file_skip_byte_limit = 0
+
+[sqlfluff:templater:placeholder]
+param_regex = (?<!:):[a-zA-Z_]\w*|\?|\{(?P<param_name>\w+)\}
+table = sample_table
+state = status
+reference = REFERENCES execution_attempts (attempt_id)
+scope = SELECT intent_id FROM intents
+where_sql = WHERE active
+columns = publication_id
+max_result_retries = 3

@@ -205,6 +205,7 @@ class TransformationContract(BaseModel):
     non_published_retention_days: int = Field(ge=1)
     snapshot_retention_days: int = Field(ge=1, default=7)
     coverage_tolerance: float = Field(ge=0.0, le=1.0, default=0.0)
+    acceptance_dataset_version: str = "acc_v1"
     acceptance_rate_limit: AcceptanceRateLimit
     pre_processing_version: str = "1.0.0"
     post_processing_version: str = "1.0.0"
@@ -363,6 +364,11 @@ class AcceptanceEvidence(BaseModel):
     transformation_id: str
     release_id: str
     acceptance_dataset_version: str
+    acceptance_dataset_hash: str
+    evaluation_policy_hash: str
+    evaluation_impl_version: str
+    baseline_release_id: str | None = None
+    baseline_evidence_id: str | None = None
     metrics: EvaluationMetrics
     gate_outcomes: dict[str, bool]
     gate_passed: bool

@@ -764,7 +764,7 @@ def test_s_two_tx_submission_runs_outside_db_tx_and_recovers_failures(tmp_path: 
         # Raise right after Tx1 before inference starts (via baseline evidence lookup).
         with mock.patch.object(
             sqlite_cp,
-            "get_latest_acceptance_evidence",
+            "get_comparable_acceptance_evidence",
             side_effect=RuntimeError("pre-inference failure"),
         ):
             with pytest.raises(RuntimeError, match="pre-inference failure"):

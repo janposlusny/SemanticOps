@@ -101,8 +101,9 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         m2, ev2, p2 = svc.submit_manifest_and_plan(
             alice, draft_id=d2.draft_id, authorised_budget_usd=5.0
         )
+        assert isinstance(ev2, StakeholderAcceptanceView)
+        assert not hasattr(ev2, "metrics")
         assert ev2.gate_passed is True
-        assert ev2.metrics.accuracy == 1.0
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
 
         # Invariant 10: stakeholder sees pass/fail only (no metrics) & cannot read failure details.
@@ -111,6 +112,7 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         assert not hasattr(sh_view, "metrics")
         rev_view = svc.get_acceptance_evidence_summary(bob, m2.release_id)
         assert isinstance(rev_view, AcceptanceEvidence)
+        assert rev_view.metrics.accuracy == 1.0
         with pytest.raises(AuthorizationError):
             svc.get_acceptance_failure_details(alice, ev2.evidence_id)
         # Governance can inspect acceptance failure details.

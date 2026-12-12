@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from semanticops.domain.models import (
     AcceptanceFailureDetail,
@@ -11,7 +16,10 @@ from semanticops.domain.models import (
     SentimentLabel,
     SentimentOutput,
     TransformationContract,
+    ValidationPolicyError,
 )
+
+EVALUATION_IMPL_VERSION = "eval_v1"
 
 LABELS: tuple[str, ...] = (
     SentimentLabel.POSITIVE.value,
@@ -30,6 +38,55 @@ class EvalPrediction:
     tokens: int
     cost_usd: float
     latency_ms: float
+
+
+def compute_evaluation_policy_hash(contract: TransformationContract) -> str:
+    """Compute canonical SHA-256 digest binding the active acceptance evaluation policy."""
+    canonical = json.dumps(
+        {
+            "acceptance_dataset_version": contract.acceptance_dataset_version,
+            "evaluation_thresholds": contract.evaluation_thresholds.model_dump(mode="json"),
+            "max_eval_cost": contract.cost_limits.max_eval_cost,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_dataset_content_hash(rows: Sequence[Any]) -> str:
+    """Compute deterministic SHA-256 content hash over canonical evaluation dataset rows."""
+    canonical = json.dumps(
+        [
+            {
+                "record_id": str(r.record_id),
+                "language": str(r.language),
+                "text": str(r.text),
+                "expected_sentiment": str(r.expected_sentiment),
+                "slice_name": str(r.slice_name),
+            }
+            for r in rows
+        ],
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def resolve_acceptance_dataset_path(datasets_dir: Path, dataset_version: str) -> Path:
+    """Resolve an explicit acceptance dataset version to an immutable file on disk."""
+    versioned = datasets_dir / f"acceptance_{dataset_version}.jsonl"
+    if versioned.exists():
+        return versioned
+    if dataset_version == "acc_v1":
+        legacy_default = datasets_dir / "acceptance.jsonl"
+        if legacy_default.exists():
+            return legacy_default
+    raise ValidationPolicyError(
+        f"Acceptance dataset version '{dataset_version}' not found under {datasets_dir}"
+    )
 
 
 def compute_evaluation_metrics(

@@ -124,6 +124,11 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             transformation_id TEXT NOT NULL,
             release_id TEXT NOT NULL REFERENCES manifests(release_id),
             acceptance_dataset_version TEXT NOT NULL,
+            acceptance_dataset_hash TEXT NOT NULL,
+            evaluation_policy_hash TEXT NOT NULL,
+            evaluation_impl_version TEXT NOT NULL,
+            baseline_release_id TEXT,
+            baseline_evidence_id TEXT,
             metrics_json TEXT NOT NULL,
             gate_outcomes_json TEXT NOT NULL,
             gate_passed INTEGER NOT NULL CHECK (gate_passed IN (0, 1)),
@@ -483,15 +488,29 @@ def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) 
         )
 
 
+def _hydrate_manifest_row(row: tuple[Any, ...]) -> TransformationManifest:
+    manifest = TransformationManifest.model_validate_json(row[0])
+    return manifest.model_copy(
+        update={
+            "state": ManifestState(row[1]),
+            "base_release_id": str(row[2]) if row[2] is not None else None,
+            "submitted_by": str(row[3]),
+            "submitted_at": datetime.fromisoformat(str(row[4])),
+        }
+    )
+
+
 def get_manifest(conn: sqlite3.Connection, release_id: str) -> TransformationManifest:
     row = conn.execute(
-        "SELECT manifest_json, state FROM manifests WHERE release_id = ?",
+        """
+        SELECT manifest_json, state, base_release_id, submitted_by, submitted_at
+        FROM manifests WHERE release_id = ?
+        """,
         (release_id,),
     ).fetchone()
     if row is None:
         raise KeyError(f"Manifest not found: {release_id}")
-    manifest = TransformationManifest.model_validate_json(row[0])
-    return manifest.model_copy(update={"state": ManifestState(row[1])})
+    return _hydrate_manifest_row(row)
 
 
 def list_manifests(
@@ -499,18 +518,14 @@ def list_manifests(
 ) -> list[TransformationManifest]:
     rows = conn.execute(
         """
-        SELECT manifest_json, state FROM manifests
+        SELECT manifest_json, state, base_release_id, submitted_by, submitted_at
+        FROM manifests
         WHERE transformation_id = ?
         ORDER BY submitted_at DESC
         """,
         (transformation_id,),
     ).fetchall()
-    return [
-        TransformationManifest.model_validate_json(r[0]).model_copy(
-            update={"state": ManifestState(r[1])}
-        )
-        for r in rows
-    ]
+    return [_hydrate_manifest_row(r) for r in rows]
 
 
 def update_manifest_state(
@@ -715,16 +730,36 @@ def has_active_acceptance_intent(
     return row is not None
 
 
-def has_acceptance_evidence_for_dataset(
-    conn: sqlite3.Connection, release_id: str, acceptance_dataset_version: str
+def has_comparable_acceptance_evidence(
+    conn: sqlite3.Connection,
+    *,
+    release_id: str,
+    acceptance_dataset_version: str,
+    acceptance_dataset_hash: str,
+    evaluation_impl_version: str,
+    baseline_release_id: str | None,
 ) -> bool:
     row = conn.execute(
         """
         SELECT 1 FROM acceptance_evidence
-        WHERE release_id = ? AND acceptance_dataset_version = ?
+        WHERE release_id = ?
+          AND acceptance_dataset_version = ?
+          AND acceptance_dataset_hash = ?
+          AND evaluation_impl_version = ?
+          AND (
+              (? IS NULL AND baseline_release_id IS NULL)
+              OR baseline_release_id = ?
+          )
         LIMIT 1
         """,
-        (release_id, acceptance_dataset_version),
+        (
+            release_id,
+            acceptance_dataset_version,
+            acceptance_dataset_hash,
+            evaluation_impl_version,
+            baseline_release_id,
+            baseline_release_id,
+        ),
     ).fetchone()
     return row is not None
 
@@ -887,6 +922,33 @@ def fail_acceptance_evaluation_intent(
             )
 
 
+_ACC_EVIDENCE_COLS = """
+    evidence_id, transformation_id, release_id, acceptance_dataset_version,
+    acceptance_dataset_hash, evaluation_policy_hash, evaluation_impl_version,
+    baseline_release_id, baseline_evidence_id,
+    metrics_json, gate_outcomes_json, gate_passed, mlflow_run_id, created_at
+""".strip()
+
+
+def _row_to_acceptance_evidence(row: tuple[Any, ...]) -> AcceptanceEvidence:
+    return AcceptanceEvidence(
+        evidence_id=str(row[0]),
+        transformation_id=str(row[1]),
+        release_id=str(row[2]),
+        acceptance_dataset_version=str(row[3]),
+        acceptance_dataset_hash=str(row[4]),
+        evaluation_policy_hash=str(row[5]),
+        evaluation_impl_version=str(row[6]),
+        baseline_release_id=str(row[7]) if row[7] is not None else None,
+        baseline_evidence_id=str(row[8]) if row[8] is not None else None,
+        metrics=EvaluationMetrics.model_validate_json(row[9]),
+        gate_outcomes=json.loads(row[10]),
+        gate_passed=bool(row[11]),
+        mlflow_run_id=str(row[12]) if row[12] is not None else None,
+        created_at=datetime.fromisoformat(str(row[13])),
+    )
+
+
 def save_acceptance_evidence(
     conn: sqlite3.Connection,
     evidence: AcceptanceEvidence,
@@ -897,14 +959,21 @@ def save_acceptance_evidence(
             """
             INSERT INTO acceptance_evidence(
                 evidence_id, transformation_id, release_id, acceptance_dataset_version,
+                acceptance_dataset_hash, evaluation_policy_hash, evaluation_impl_version,
+                baseline_release_id, baseline_evidence_id,
                 metrics_json, gate_outcomes_json, gate_passed, mlflow_run_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 evidence.evidence_id,
                 evidence.transformation_id,
                 evidence.release_id,
                 evidence.acceptance_dataset_version,
+                evidence.acceptance_dataset_hash,
+                evidence.evaluation_policy_hash,
+                evidence.evaluation_impl_version,
+                evidence.baseline_release_id,
+                evidence.baseline_evidence_id,
                 evidence.metrics.model_dump_json(),
                 json.dumps(evidence.gate_outcomes, sort_keys=True),
                 1 if evidence.gate_passed else 0,
@@ -935,28 +1004,54 @@ def get_latest_acceptance_evidence(
     conn: sqlite3.Connection, release_id: str
 ) -> AcceptanceEvidence | None:
     row = conn.execute(
-        """
-        SELECT evidence_id, transformation_id, release_id, acceptance_dataset_version,
-               metrics_json, gate_outcomes_json, gate_passed, mlflow_run_id, created_at
+        f"""
+        SELECT {_ACC_EVIDENCE_COLS}
         FROM acceptance_evidence
         WHERE release_id = ?
         ORDER BY created_at DESC LIMIT 1
         """,
         (release_id,),
     ).fetchone()
-    if row is None:
-        return None
-    return AcceptanceEvidence(
-        evidence_id=row[0],
-        transformation_id=row[1],
-        release_id=row[2],
-        acceptance_dataset_version=row[3],
-        metrics=EvaluationMetrics.model_validate_json(row[4]),
-        gate_outcomes=json.loads(row[5]),
-        gate_passed=bool(row[6]),
-        mlflow_run_id=row[7],
-        created_at=datetime.fromisoformat(row[8]),
-    )
+    return _row_to_acceptance_evidence(row) if row is not None else None
+
+
+def get_acceptance_evidence_by_id(
+    conn: sqlite3.Connection, evidence_id: str
+) -> AcceptanceEvidence | None:
+    row = conn.execute(
+        f"SELECT {_ACC_EVIDENCE_COLS} FROM acceptance_evidence WHERE evidence_id = ?",
+        (evidence_id,),
+    ).fetchone()
+    return _row_to_acceptance_evidence(row) if row is not None else None
+
+
+def get_comparable_acceptance_evidence(
+    conn: sqlite3.Connection,
+    *,
+    release_id: str,
+    acceptance_dataset_version: str,
+    acceptance_dataset_hash: str,
+    evaluation_impl_version: str,
+) -> AcceptanceEvidence | None:
+    """Return latest acceptance evidence matching dataset version, content hash, and impl."""
+    row = conn.execute(
+        f"""
+        SELECT {_ACC_EVIDENCE_COLS}
+        FROM acceptance_evidence
+        WHERE release_id = ?
+          AND acceptance_dataset_version = ?
+          AND acceptance_dataset_hash = ?
+          AND evaluation_impl_version = ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (
+            release_id,
+            acceptance_dataset_version,
+            acceptance_dataset_hash,
+            evaluation_impl_version,
+        ),
+    ).fetchone()
+    return _row_to_acceptance_evidence(row) if row is not None else None
 
 
 def get_acceptance_details_raw(

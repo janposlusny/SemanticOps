@@ -16,6 +16,7 @@ from pathlib import Path  # noqa: E402
 
 from semanticops.domain.invariants import assert_invariants  # noqa: E402
 from semanticops.domain.models import (  # noqa: E402
+    AcceptanceEvidence,
     AttemptState,
     AuthorizationError,
     InferenceConfig,
@@ -101,10 +102,7 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
             alice, draft_id=draft_v1.draft_id, authorised_budget_usd=5.0
         )
         if not ev1.gate_passed:
-            raise RuntimeError(
-                f"Unexpected baseline acceptance failure: "
-                f"{ev1.metrics.accuracy} {ev1.gate_outcomes}"
-            )
+            raise RuntimeError(f"Unexpected baseline acceptance failure: {ev1.gate_outcomes}")
         _, intent1 = svc.approve_manifest(
             bob,
             release_id=m1.release_id,
@@ -149,9 +147,15 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
             alice, draft_id=draft_v2.draft_id, authorised_budget_usd=5.0
         )
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+        rev_ev2 = svc.get_acceptance_evidence_summary(bob, m2.release_id)
+        acc_str = (
+            f"{rev_ev2.metrics.accuracy:.2%}"
+            if isinstance(rev_ev2, AcceptanceEvidence)
+            else "restricted"
+        )
         print(
             f"[Step 4] Submitted manifest {m2.release_id} & plan {p2.plan_id}; "
-            f"acceptance gate_passed={ev2.gate_passed} (acc={ev2.metrics.accuracy:.2%})."
+            f"acceptance gate_passed={ev2.gate_passed} (acc={acc_str})."
         )
 
         try:

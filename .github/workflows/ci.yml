@@ -18,6 +18,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
       - name: Check
+        env:
+          SKIP: gitleaks # No staged changes in CI. The next step scans the full history.
         run: scripts/check.sh
       - name: Secret scan (full history)
         run: |

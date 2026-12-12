@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,6 @@ from semanticops.domain.hashing import (
     duckdb_deletion_where_sql,
 )
 from semanticops.domain.models import (
-    AuthorisationKind,
     CostBoundViolationError,
     DeletionSemantics,
     FieldSpec,
@@ -61,6 +60,19 @@ def connect_dp(db_path: Path) -> duckdb.DuckDBPyConnection:
     conn = duckdb.connect(str(db_path))
     conn.execute("SET TimeZone = 'UTC'")
     return conn
+
+
+@contextmanager
+def _transaction(conn: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        # A failed commit may already have rolled back. Preserve the original error.
+        with suppress(duckdb.Error):
+            conn.execute("ROLLBACK")
+        raise
 
 
 def init_dp_schema(conn: duckdb.DuckDBPyConnection) -> None:
@@ -172,12 +184,8 @@ def seed_source_conversations(
     conn: duckdb.DuckDBPyConnection, rows: Sequence[dict[str, Any]]
 ) -> int:
     """Seed or upsert rows into customer_conversations and append history version."""
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        next_ver_row = conn.execute(
-            "SELECT COALESCE(MAX(source_version), 0) + 1 FROM customer_conversations_history"
-        ).fetchone()
-        ver = int(next_ver_row[0]) if next_ver_row is not None else 1
+    with _transaction(conn):
+        ver = get_latest_source_version(conn) + 1
         for r in rows:
             conn.execute(
                 """
@@ -198,11 +206,7 @@ def seed_source_conversations(
                 """,
                 [r["conversation_id"], ver, r["language"], r["text"], r["updated_at"]],
             )
-        conn.execute("COMMIT")
         return ver
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def update_source_conversation(
@@ -253,12 +257,8 @@ def erase_source_conversation(
 ) -> int:
     """Hard-delete a source record, record PII-free erasure tombstone, and purge its results."""
     now_iso = utc_now().isoformat()
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        next_ver_row = conn.execute(
-            "SELECT COALESCE(MAX(source_version), 0) + 1 FROM customer_conversations_history"
-        ).fetchone()
-        ver = int(next_ver_row[0]) if next_ver_row is not None else 1
+    with _transaction(conn):
+        ver = get_latest_source_version(conn) + 1
 
         conn.execute(
             "DELETE FROM customer_conversations WHERE conversation_id = ?",
@@ -282,11 +282,7 @@ def erase_source_conversation(
         )
         conn.execute("DELETE FROM results WHERE input_record_id = ?", [conversation_id])
         conn.execute("DELETE FROM result_failures WHERE input_record_id = ?", [conversation_id])
-        conn.execute("COMMIT")
         return ver
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_latest_source_version(conn: duckdb.DuckDBPyConnection) -> int:
@@ -391,8 +387,7 @@ def create_production_run(
     release_id: str,
     spend_date: str,
 ) -> None:
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         conn.execute(
             """
             INSERT INTO production_runs(
@@ -403,10 +398,6 @@ def create_production_run(
             """,
             [run_id, transformation_id, release_id, spend_date, utc_now().isoformat()],
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_production_run(conn: duckdb.DuckDBPyConnection, run_id: str) -> dict[str, Any]:
@@ -478,8 +469,7 @@ def reserve_production_chunk_budget(
     max_run_micros = usd_to_micros_floor(max_cost_per_run)
     max_day_micros = usd_to_micros_floor(max_daily_cost)
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         run_row = conn.execute(
             """
             SELECT release_id, reserved_budget_micros,
@@ -495,36 +485,17 @@ def reserve_production_chunk_budget(
         run_res = int(run_row[1])
         run_used = run_res + int(run_row[2]) + int(run_row[3])
 
-        viol_row = conn.execute(
-            """
-            SELECT COUNT(*) FROM production_runs
-            WHERE transformation_id = ? AND spend_date = ? AND release_id = ?
-              AND cost_bound_violated = TRUE
-            """,
-            [transformation_id, spend_date, release_id],
-        ).fetchone()
-        if viol_row is not None and int(viol_row[0]) > 0:
-            conn.execute("COMMIT")
+        if has_production_cost_bound_violation(
+            conn, transformation_id=transformation_id, spend_date=spend_date, release_id=release_id
+        ):
             raise CostBoundViolationError(
                 f"Cost-bound violation recorded for {transformation_id} release {release_id} "
                 f"on {spend_date}; further inference blocked until contract/model is fixed"
             )
 
-        day_row = conn.execute(
-            """
-            SELECT COALESCE(
-                SUM(confirmed_spend_micros + uncertain_spend_micros + reserved_budget_micros),
-                0
-            )
-            FROM production_runs
-            WHERE transformation_id = ? AND spend_date = ?
-            """,
-            [transformation_id, spend_date],
-        ).fetchone()
-        day_used = int(day_row[0]) if day_row is not None else 0
+        day_used = _daily_production_spend_micros(conn, transformation_id, spend_date)
 
         if (run_used + chunk_micros > max_run_micros) or (day_used + chunk_micros > max_day_micros):
-            conn.execute("COMMIT")
             return False
 
         new_res = run_res + chunk_micros
@@ -536,15 +507,7 @@ def reserve_production_chunk_budget(
             """,
             [new_res, run_id],
         )
-        conn.execute("COMMIT")
         return True
-    except Exception:
-        if isinstance(conn, duckdb.DuckDBPyConnection):
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-        raise
 
 
 def settle_production_chunk_budget(
@@ -567,8 +530,7 @@ def settle_production_chunk_budget(
     overrun = (conf_micros + unc_micros) > rel_micros
     now_iso = utc_now().isoformat()
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         if settlement_key is not None:
             existing = conn.execute(
                 """
@@ -581,7 +543,6 @@ def settle_production_chunk_budget(
             ).fetchone()
             if existing is not None:
                 prior_overrun = bool(existing[0])
-                conn.execute("COMMIT")
                 if prior_overrun:
                     raise CostBoundViolationError(
                         f"Actual production chunk spend "
@@ -635,13 +596,6 @@ def settle_production_chunk_budget(
                 run_id,
             ],
         )
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     if overrun:
         raise CostBoundViolationError(
             f"Actual production chunk spend ${micros_to_usd(conf_micros + unc_micros):.6f} "
@@ -662,8 +616,7 @@ def reconcile_production_uncertain_spend(
     overrun = False
     rel_micros = 0
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         srow = conn.execute(
             """
             SELECT released_reserve_micros, confirmed_spend_micros,
@@ -676,7 +629,6 @@ def reconcile_production_uncertain_spend(
         if srow is None:
             raise KeyError(f"Production settlement not found: {run_id}/{settlement_key}")
         if bool(srow[3]):
-            conn.execute("COMMIT")
             return
         rel_micros = int(srow[0])
         old_conf = int(srow[1])
@@ -724,13 +676,6 @@ def reconcile_production_uncertain_spend(
                 run_id,
             ],
         )
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     if overrun:
         raise CostBoundViolationError(
             f"Verified production chunk spend ${micros_to_usd(verified_micros):.6f} "
@@ -746,8 +691,7 @@ def finish_production_run(
     status: str = "SUCCEEDED",
 ) -> None:
     """Finalize production run; convert unsettled reservations to uncertain spend on failure."""
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         row = conn.execute(
             """
             SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
@@ -790,18 +734,17 @@ def finish_production_run(
                 run_id,
             ],
         )
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
 
 
 def get_daily_production_spend_dp(
     conn: duckdb.DuckDBPyConnection, transformation_id: str, spend_date: str
 ) -> float:
+    return micros_to_usd(_daily_production_spend_micros(conn, transformation_id, spend_date))
+
+
+def _daily_production_spend_micros(
+    conn: duckdb.DuckDBPyConnection, transformation_id: str, spend_date: str
+) -> int:
     row = conn.execute(
         """
         SELECT COALESCE(
@@ -813,7 +756,7 @@ def get_daily_production_spend_dp(
         """,
         [transformation_id, spend_date],
     ).fetchone()
-    return micros_to_usd(int(row[0])) if row is not None else 0.0
+    return int(row[0]) if row is not None else 0
 
 
 def get_committed_result_keys(
@@ -876,8 +819,7 @@ def write_results_batch(
     skipped_erased = 0
     failures_recorded = 0
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         for outcome in outcomes:
             if outcome.input_record_id in erased_ids or outcome.input_record_id not in live_ids:
                 skipped_erased += 1
@@ -942,10 +884,6 @@ def write_results_batch(
                     ],
                 )
                 failures_recorded += 1
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
     return WriteSummary(
         valid_inserted=valid_inserted,
@@ -957,8 +895,7 @@ def write_results_batch(
 
 def sweep_erased_results(conn: duckdb.DuckDBPyConnection) -> int:
     """Post-attempt erasure sweep closing any TOCTOU window (ADR-0005)."""
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _transaction(conn):
         before_row = conn.execute("SELECT COUNT(*) FROM results").fetchone()
         before = int(before_row[0]) if before_row else 0
         conn.execute(
@@ -975,11 +912,7 @@ def sweep_erased_results(conn: duckdb.DuckDBPyConnection) -> int:
         )
         after_row = conn.execute("SELECT COUNT(*) FROM results").fetchone()
         after = int(after_row[0]) if after_row else 0
-        conn.execute("COMMIT")
         return before - after
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def get_current_generation(conn: duckdb.DuckDBPyConnection, transformation_id: str) -> int:
@@ -990,16 +923,30 @@ def get_current_generation(conn: duckdb.DuckDBPyConnection, transformation_id: s
     return int(row[0]) if row is not None else 0
 
 
+_PUBLICATION_FIELDS = (
+    "publication_id",
+    "transformation_id",
+    "generation",
+    "previous_generation",
+    "release_id",
+    "manifest_json",
+    "authorisation_id",
+    "authorisation_kind",
+    "execution_plan_id",
+    "execution_attempt_id",
+    "source_snapshot_ref",
+    "published_by",
+    "published_at",
+)
+_PUBLICATION_COLUMNS = ", ".join(_PUBLICATION_FIELDS)
+
+
 def get_current_publication(
     conn: duckdb.DuckDBPyConnection, transformation_id: str
 ) -> PublicationRecord | None:
     row = conn.execute(
-        """
-        SELECT publication_id, transformation_id, generation, previous_generation,
-               release_id, manifest_json, authorisation_id, authorisation_kind,
-               execution_plan_id, execution_attempt_id, source_snapshot_ref,
-               published_by, published_at
-        FROM publication_history
+        f"""
+        SELECT {_PUBLICATION_COLUMNS} FROM publication_history
         WHERE transformation_id = ?
         ORDER BY generation DESC LIMIT 1
         """,
@@ -1014,15 +961,31 @@ def lookup_publication_by_id(
     conn: duckdb.DuckDBPyConnection, publication_id: str
 ) -> PublicationRecord | None:
     row = conn.execute(
-        """
-        SELECT publication_id, transformation_id, generation, previous_generation,
-               release_id, manifest_json, authorisation_id, authorisation_kind,
-               execution_plan_id, execution_attempt_id, source_snapshot_ref,
-               published_by, published_at
-        FROM publication_history
+        f"""
+        SELECT {_PUBLICATION_COLUMNS} FROM publication_history
         WHERE publication_id = ?
         """,
         [publication_id],
+    ).fetchone()
+    return _row_to_pub(row) if row is not None else None
+
+
+def lookup_plan_publication(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    transformation_id: str,
+    execution_plan_id: str,
+    release_id: str,
+    expected_generation: int,
+) -> PublicationRecord | None:
+    """Find this plan's commit even if later generations have been published."""
+    row = conn.execute(
+        f"""
+        SELECT {_PUBLICATION_COLUMNS} FROM publication_history
+        WHERE transformation_id = ? AND execution_plan_id = ?
+          AND release_id = ? AND previous_generation = ?
+        """,
+        [transformation_id, execution_plan_id, release_id, expected_generation],
     ).fetchone()
     return _row_to_pub(row) if row is not None else None
 
@@ -1040,12 +1003,8 @@ def list_publications(
     conn: duckdb.DuckDBPyConnection, transformation_id: str
 ) -> list[PublicationRecord]:
     rows = conn.execute(
-        """
-        SELECT publication_id, transformation_id, generation, previous_generation,
-               release_id, manifest_json, authorisation_id, authorisation_kind,
-               execution_plan_id, execution_attempt_id, source_snapshot_ref,
-               published_by, published_at
-        FROM publication_history
+        f"""
+        SELECT {_PUBLICATION_COLUMNS} FROM publication_history
         WHERE transformation_id = ?
         ORDER BY generation ASC
         """,
@@ -1055,53 +1014,19 @@ def list_publications(
 
 
 def _row_to_pub(row: tuple[Any, ...]) -> PublicationRecord:
-    return PublicationRecord(
-        publication_id=str(row[0]),
-        transformation_id=str(row[1]),
-        generation=int(row[2]),
-        previous_generation=int(row[3]),
-        release_id=str(row[4]),
-        manifest_json=str(row[5]),
-        authorisation_id=str(row[6]),
-        authorisation_kind=AuthorisationKind(str(row[7])),
-        execution_plan_id=str(row[8]) if row[8] is not None else None,
-        execution_attempt_id=str(row[9]) if row[9] is not None else None,
-        source_snapshot_ref=str(row[10]),
-        published_by=str(row[11]),
-        published_at=datetime.fromisoformat(str(row[12])),
-    )
+    return PublicationRecord.model_validate(dict(zip(_PUBLICATION_FIELDS, row, strict=True)))
 
 
 def commit_publication(
     conn: duckdb.DuckDBPyConnection, record: PublicationRecord
 ) -> PublicationRecord:
     """Conditionally insert publication row iff current MAX(generation) == previous_generation."""
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        existing_by_id = conn.execute(
-            """
-            SELECT publication_id, transformation_id, generation, previous_generation,
-                   release_id, manifest_json, authorisation_id, authorisation_kind,
-                   execution_plan_id, execution_attempt_id, source_snapshot_ref,
-                   published_by, published_at
-            FROM publication_history
-            WHERE publication_id = ?
-            """,
-            [record.publication_id],
-        ).fetchone()
-        if existing_by_id is not None:
-            conn.execute("COMMIT")
-            return _row_to_pub(existing_by_id)
+    with _transaction(conn):
+        existing = lookup_publication_by_id(conn, record.publication_id)
+        if existing is not None:
+            return existing
 
-        curr_row = conn.execute(
-            """
-            SELECT COALESCE(MAX(generation), 0)
-            FROM publication_history
-            WHERE transformation_id = ?
-            """,
-            [record.transformation_id],
-        ).fetchone()
-        curr_gen = int(curr_row[0]) if curr_row is not None else 0
+        curr_gen = get_current_generation(conn, record.transformation_id)
         if curr_gen != record.previous_generation:
             raise PublicationConflictError(
                 f"Expected generation {record.previous_generation}, but data plane is at {curr_gen}"
@@ -1132,11 +1057,7 @@ def commit_publication(
                 record.published_at.isoformat(),
             ],
         )
-        conn.execute("COMMIT")
         return record
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def query_current_results(

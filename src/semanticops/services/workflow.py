@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -385,15 +385,23 @@ class SemanticOpsService:
             release_id=manifest.release_id,
             execution_plan_id=plan_id,
             acceptance_dataset_version=batch.version,
-            status="RUNNING",
+            claim_generation=0,
             reserved_budget_usd=micros_to_usd(batch.total_micros),
-            worker_id=f"acc_{uuid.uuid4().hex[:8]}",
-            lease_expires_at=now + timedelta(seconds=self.acceptance_lease_seconds),
             created_by=actor.user_id,
             created_at=now,
         )
         sqlite_cp.create_acceptance_evaluation_intent(self.cp_conn, intent)
-        return intent
+        claimed = sqlite_cp.claim_intent(
+            self.cp_conn,
+            "acceptance",
+            intent_id=intent.eval_intent_id,
+            worker_id=f"acc_{uuid.uuid4().hex[:8]}",
+            lease_seconds=self.acceptance_lease_seconds,
+            now=now,
+        )
+        if claimed is None:
+            raise StaleOwnershipError(f"Could not claim {intent.eval_intent_id}")
+        return sqlite_cp.get_acceptance_evaluation_intent(self.cp_conn, claimed)
 
     def _current_published_distribution(self, transformation_id: str) -> dict[str, float] | None:
         pub = duckdb_dp.get_current_publication(self.dp_conn, transformation_id)

@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from semanticops.domain.models import (
     AcceptanceEvaluationIntent,
@@ -73,8 +73,7 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = False) -> Iterato
 
 def init_cp_schema(conn: sqlite3.Connection) -> None:
     """Create all control-plane tables using portable SQL (no engine-specific locks)."""
-    conn.executescript(
-        """
+    schema = """
         CREATE TABLE IF NOT EXISTS contracts (
             transformation_id TEXT NOT NULL,
             contract_version TEXT NOT NULL,
@@ -155,27 +154,6 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (evidence_id, record_id)
         );
 
-        CREATE TABLE IF NOT EXISTS acceptance_evaluation_intents (
-            eval_intent_id TEXT PRIMARY KEY,
-            transformation_id TEXT NOT NULL,
-            release_id TEXT NOT NULL REFERENCES manifests(release_id),
-            execution_plan_id TEXT REFERENCES execution_plans(plan_id),
-            acceptance_dataset_version TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED')),
-            reserved_budget_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
-            confirmed_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
-            uncertain_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
-            cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
-            evidence_id TEXT REFERENCES acceptance_evidence(evidence_id),
-            worker_id TEXT,
-            lease_expires_at TEXT,
-            claim_generation INTEGER NOT NULL DEFAULT 1,
-            error_message TEXT,
-            created_by TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            finished_at TEXT
-        );
-
         CREATE TABLE IF NOT EXISTS execution_plans (
             plan_id TEXT PRIMARY KEY,
             transformation_id TEXT NOT NULL,
@@ -209,25 +187,62 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             ON authorisations(execution_plan_id)
             WHERE kind = 'PUBLISH_NEW_RELEASE' AND execution_plan_id IS NOT NULL;
 
-        CREATE TABLE IF NOT EXISTS execution_intents (
-            intent_id TEXT PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS intents (
+            intent_id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT NOT NULL,
             transformation_id TEXT NOT NULL,
-            execution_plan_id TEXT NOT NULL REFERENCES execution_plans(plan_id),
-            release_id TEXT NOT NULL,
-            authorisation_id TEXT NOT NULL REFERENCES authorisations(authorisation_id),
-            idempotency_token TEXT NOT NULL UNIQUE CHECK (length(idempotency_token) <= 64),
-            status TEXT NOT NULL CHECK (status IN ('PENDING', 'DISPATCHED', 'COMPLETED', 'FAILED')),
-            claimed_by TEXT,
+            release_id TEXT NOT NULL REFERENCES manifests(release_id),
+            execution_plan_id TEXT REFERENCES execution_plans(plan_id),
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            worker_id TEXT,
             lease_expires_at TEXT,
             claim_generation INTEGER NOT NULL DEFAULT 0,
-            created_by TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            finished_at TEXT,
+            error_message TEXT,
+            acceptance_dataset_version TEXT,
+            evidence_id TEXT REFERENCES acceptance_evidence(evidence_id),
+            reserved_budget_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_budget_micros >= 0),
+            confirmed_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_spend_micros >= 0),
+            uncertain_spend_micros INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_spend_micros >= 0),
+            cost_bound_violated INTEGER NOT NULL DEFAULT 0 CHECK (cost_bound_violated IN (0, 1)),
+            idempotency_token TEXT UNIQUE CHECK (length(idempotency_token) <= 64),
+            authorisation_id TEXT REFERENCES authorisations(authorisation_id),
+            authorisation_kind TEXT,
+            execution_attempt_id TEXT,
+            expected_generation INTEGER CHECK (expected_generation >= 0),
+            UNIQUE (intent_id, kind),
+            CHECK (
+                (kind = 'acceptance' AND acceptance_dataset_version IS NOT NULL
+                 AND status IN ('PENDING','RUNNING','COMPLETED','FAILED'))
+                OR (kind = 'execution' AND execution_plan_id IS NOT NULL
+                    AND authorisation_id IS NOT NULL AND idempotency_token IS NOT NULL
+                    AND status IN ('PENDING','DISPATCHED','COMPLETED','FAILED'))
+                OR (kind = 'publication' AND authorisation_id IS NOT NULL
+                    AND authorisation_kind IS NOT NULL AND expected_generation IS NOT NULL
+                    AND status IN ('PENDING','CONFIRMED','FAILED','SUPERSEDED_STALE'))
+            )
         );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_active_publication
+            ON intents(transformation_id, expected_generation)
+            WHERE kind = 'publication' AND status IN ('PENDING', 'CONFIRMED');
+
+        CREATE VIEW IF NOT EXISTS execution_intents AS
+            SELECT *, worker_id AS claimed_by FROM intents WHERE kind = 'execution';
+
+        CREATE VIEW IF NOT EXISTS acceptance_evaluation_intents AS
+            SELECT *, intent_id AS eval_intent_id FROM intents WHERE kind = 'acceptance';
+
+        CREATE VIEW IF NOT EXISTS publication_intents AS
+            SELECT *, intent_id AS publication_id, finished_at AS reconciled_at
+            FROM intents WHERE kind = 'publication';
 
         CREATE TABLE IF NOT EXISTS execution_attempts (
             attempt_id TEXT PRIMARY KEY,
             execution_plan_id TEXT NOT NULL REFERENCES execution_plans(plan_id),
-            execution_intent_id TEXT NOT NULL REFERENCES execution_intents(intent_id),
+            execution_intent_id TEXT NOT NULL,
             transformation_id TEXT NOT NULL,
             release_id TEXT NOT NULL,
             state TEXT NOT NULL CHECK (
@@ -246,29 +261,10 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             claim_generation INTEGER NOT NULL DEFAULT 0,
             error_message TEXT,
             started_at TEXT,
-            finished_at TEXT
+            finished_at TEXT,
+            intent_kind TEXT NOT NULL DEFAULT 'execution' CHECK (intent_kind = 'execution'),
+            FOREIGN KEY (execution_intent_id, intent_kind) REFERENCES intents(intent_id, kind)
         );
-
-        CREATE TABLE IF NOT EXISTS publication_intents (
-            publication_id TEXT PRIMARY KEY,
-            transformation_id TEXT NOT NULL,
-            release_id TEXT NOT NULL,
-            authorisation_id TEXT NOT NULL REFERENCES authorisations(authorisation_id),
-            authorisation_kind TEXT NOT NULL,
-            execution_plan_id TEXT,
-            execution_attempt_id TEXT,
-            expected_generation INTEGER NOT NULL CHECK (expected_generation >= 0),
-            status TEXT NOT NULL CHECK (
-                status IN ('PENDING', 'CONFIRMED', 'FAILED', 'SUPERSEDED_STALE')
-            ),
-            created_by TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            reconciled_at TEXT
-        );
-
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_active_pub_intent_gen
-            ON publication_intents(transformation_id, expected_generation)
-            WHERE status IN ('PENDING', 'CONFIRMED');
 
         CREATE TABLE IF NOT EXISTS audit_events (
             event_id TEXT PRIMARY KEY,
@@ -282,9 +278,58 @@ def init_cp_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL
         );
         """
-    )
     with transaction(conn, immediate=True):
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        upgrade = "execution_intents" in tables
+        if upgrade:
+            for name in (
+                "execution_intents",
+                "acceptance_evaluation_intents",
+                "publication_intents",
+                "execution_attempts",
+                "chunk_events",
+            ):
+                if name in tables:
+                    conn.execute(f"ALTER TABLE {name} RENAME TO old_{name}")
+        # executescript would commit halfway through the migration.
+        for statement in schema.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        if upgrade:
+            _migrate_intents(conn)
         init_ledger(conn)
+        if upgrade:
+            if "chunk_events" in tables:
+                conn.execute("INSERT INTO chunk_events SELECT * FROM old_chunk_events")
+                conn.execute("DROP TABLE old_chunk_events")
+            conn.execute("DROP TABLE old_execution_attempts")
+            conn.execute("DROP TABLE old_execution_intents")
+
+
+def _migrate_intents(conn: sqlite3.Connection) -> None:
+    """Copy the three previous intent layouts and rebind the attempt foreign key."""
+    conn.execute("""
+        INSERT INTO intents(kind, intent_id, transformation_id, execution_plan_id, release_id,
+            authorisation_id, idempotency_token, status, worker_id, lease_expires_at,
+            claim_generation, created_by, created_at)
+        SELECT 'execution', * FROM old_execution_intents
+    """)
+    conn.execute("""
+        INSERT INTO intents(kind, intent_id, transformation_id, release_id, execution_plan_id,
+            acceptance_dataset_version, status, reserved_budget_micros, confirmed_spend_micros,
+            uncertain_spend_micros, cost_bound_violated, evidence_id, worker_id, lease_expires_at,
+            claim_generation, error_message, created_by, created_at, finished_at)
+        SELECT 'acceptance', * FROM old_acceptance_evaluation_intents
+    """)
+    conn.execute("""
+        INSERT INTO intents(kind, intent_id, transformation_id, release_id, authorisation_id,
+            authorisation_kind, execution_plan_id, execution_attempt_id, expected_generation,
+            status, created_by, created_at, finished_at)
+        SELECT 'publication', * FROM old_publication_intents
+    """)
+    conn.execute("INSERT INTO execution_attempts SELECT *, 'execution' FROM old_execution_attempts")
+    conn.execute("DROP TABLE old_acceptance_evaluation_intents")
+    conn.execute("DROP TABLE old_publication_intents")
 
 
 def save_contract(conn: sqlite3.Connection, contract: TransformationContract) -> None:
@@ -554,14 +599,14 @@ def create_acceptance_evaluation_intent(
 ) -> None:
     conn.execute(
         """
-        INSERT INTO acceptance_evaluation_intents(
-            eval_intent_id, transformation_id, release_id, execution_plan_id,
+        INSERT INTO intents(
+            kind, intent_id, transformation_id, release_id, execution_plan_id,
             acceptance_dataset_version, status,
             reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros,
             cost_bound_violated, evidence_id, worker_id, lease_expires_at, claim_generation,
             error_message, created_by, created_at, finished_at
         ) VALUES (
-            :eval_intent_id, :transformation_id, :release_id, :execution_plan_id,
+            'acceptance', :eval_intent_id, :transformation_id, :release_id, :execution_plan_id,
             :acceptance_dataset_version, :status, :reserved_budget_micros,
             :confirmed_spend_micros, :uncertain_spend_micros, :cost_bound_violated,
             :evidence_id, :worker_id, :lease_expires_at, :claim_generation, :error_message,
@@ -658,52 +703,42 @@ def reclaim_expired_acceptance_intents(
     now: datetime | None = None,
 ) -> int:
     """Reclaim expired acceptance intents, charging unresolved reserves as uncertain spend."""
-    now_iso = (now or utc_now()).isoformat()
-    cur = conn.execute(
-        """
-        UPDATE acceptance_evaluation_intents
-        SET status = 'FAILED',
-            uncertain_spend_micros = uncertain_spend_micros + reserved_budget_micros,
-            reserved_budget_micros = 0,
-            error_message = COALESCE(
-                error_message, 'Acceptance lease expired (process crash or worker stall)'
-            ),
-            finished_at = :now
-        WHERE status IN ('PENDING', 'RUNNING') AND lease_expires_at <= :now
-          AND (:tid IS NULL OR transformation_id = :tid)
-          AND (:release IS NULL OR release_id = :release)
-        """,
-        {"now": now_iso, "tid": transformation_id, "release": release_id},
+    return _expire_work(
+        conn,
+        (now or utc_now()).isoformat(),
+        transformation_id=transformation_id,
+        release_id=release_id,
     )
-    return int(cur.rowcount)
 
 
-def renew_acceptance_intent_lease(
+def _expire_work(
     conn: sqlite3.Connection,
-    eval_intent_id: str,
+    now: str,
     *,
-    worker_id: str,
-    claim_generation: int,
-    lease_seconds: float,
-    now: datetime | None = None,
-) -> None:
-    """Renew an active acceptance intent lease if caller still holds ownership."""
-    new_exp = ((now or utc_now()) + timedelta(seconds=lease_seconds)).isoformat()
-    cur = conn.execute(
-        """
-        UPDATE acceptance_evaluation_intents
-        SET lease_expires_at = ?
-        WHERE eval_intent_id = ?
-          AND status = 'RUNNING'
-          AND worker_id = ?
-          AND claim_generation = ?
+    execution_id: str | None = None,
+    transformation_id: str | None = None,
+    release_id: str | None = None,
+) -> int:
+    """Charge unfinished work once before a claim is replaced or abandoned."""
+    if execution_id is None:
+        table, state = "intents", "status"
+        scope = """kind = 'acceptance' AND lease_expires_at <= :now
+                   AND (:tid IS NULL OR transformation_id = :tid)
+                   AND (:release IS NULL OR release_id = :release)"""
+    else:
+        table, state = "execution_attempts", "state"
+        scope = "execution_intent_id = :execution"
+    return conn.execute(
+        f"""
+        UPDATE {table}
+        SET {state} = 'FAILED',
+            uncertain_spend_micros = uncertain_spend_micros + reserved_budget_micros,
+            reserved_budget_micros = 0, finished_at = :now,
+            error_message = COALESCE(error_message, 'Lease expired (worker crash or stall)')
+        WHERE {state} IN ('PENDING', 'RUNNING') AND {scope}
         """,
-        (new_exp, eval_intent_id, worker_id, claim_generation),
-    )
-    if cur.rowcount != 1:
-        raise StaleOwnershipError(
-            f"Lost ownership of acceptance evaluation intent {eval_intent_id}"
-        )
+        {"now": now, "tid": transformation_id, "release": release_id, "execution": execution_id},
+    ).rowcount
 
 
 def complete_acceptance_evaluation_intent(
@@ -717,14 +752,14 @@ def complete_acceptance_evaluation_intent(
 ) -> None:
     cur = conn.execute(
         """
-        UPDATE acceptance_evaluation_intents
+        UPDATE intents
         SET status = 'COMPLETED',
             reserved_budget_micros = 0,
             confirmed_spend_micros = :confirmed,
             uncertain_spend_micros = 0,
             evidence_id = :evidence,
             finished_at = :now
-        WHERE eval_intent_id = :intent AND status = 'RUNNING'
+        WHERE kind = 'acceptance' AND intent_id = :intent AND status = 'RUNNING'
           AND (:worker IS NULL OR worker_id = :worker)
           AND (:generation IS NULL OR claim_generation = :generation)
         """,
@@ -756,7 +791,7 @@ def fail_acceptance_evaluation_intent(
 ) -> None:
     cur = conn.execute(
         """
-        UPDATE acceptance_evaluation_intents
+        UPDATE intents
         SET status = 'FAILED',
             reserved_budget_micros = 0,
             confirmed_spend_micros = :confirmed,
@@ -764,7 +799,7 @@ def fail_acceptance_evaluation_intent(
             cost_bound_violated = :violated,
             error_message = :error,
             finished_at = :now
-        WHERE eval_intent_id = :intent AND status = 'RUNNING'
+        WHERE kind = 'acceptance' AND intent_id = :intent AND status = 'RUNNING'
           AND (:worker IS NULL OR worker_id = :worker)
           AND (:generation IS NULL OR claim_generation = :generation)
         """,
@@ -975,12 +1010,12 @@ def get_authorisation_for_plan(
 def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -> None:
     conn.execute(
         """
-        INSERT INTO execution_intents(
-            intent_id, transformation_id, execution_plan_id, release_id,
-            authorisation_id, idempotency_token, status, claimed_by,
+        INSERT INTO intents(
+            kind, intent_id, transformation_id, execution_plan_id, release_id,
+            authorisation_id, idempotency_token, status, worker_id,
             lease_expires_at, claim_generation, created_by, created_at
         ) VALUES (
-            :intent_id, :transformation_id, :execution_plan_id, :release_id,
+            'execution', :intent_id, :transformation_id, :execution_plan_id, :release_id,
             :authorisation_id, :idempotency_token, :status, :claimed_by, :lease_expires_at,
             :claim_generation, :created_by, :created_at
         )
@@ -1037,7 +1072,7 @@ def _assert_intent_ownership_in_tx(
         """
         SELECT 1 FROM execution_intents
         WHERE intent_id = :intent AND status = 'DISPATCHED'
-          AND (:worker IS NULL OR claimed_by = :worker)
+          AND (:worker IS NULL OR worker_id = :worker)
           AND (:generation IS NULL OR claim_generation = :generation)
         """,
         {
@@ -1074,59 +1109,60 @@ def claim_next_execution_intent(
     now: datetime | None = None,
 ) -> ExecutionIntent | None:
     """Atomically claim oldest PENDING or lease-expired DISPATCHED execution intent."""
-    now_dt = now or utc_now()
-    now_iso = now_dt.isoformat()
-    exp_iso = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+    with transaction(conn, immediate=True):
+        claimed = claim_intent(
+            conn,
+            "execution",
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            transformation_id=transformation_id,
+            intent_id=intent_id,
+            now=now or utc_now(),
+        )
+        return get_execution_intent(conn, claimed) if claimed is not None else None
 
+
+def claim_intent(
+    conn: sqlite3.Connection,
+    kind: Literal["acceptance", "execution"],
+    *,
+    worker_id: str,
+    lease_seconds: float,
+    now: datetime,
+    transformation_id: str | None = None,
+    intent_id: str | None = None,
+) -> str | None:
+    """Claim pending work in the caller's write transaction. Only execution can be reassigned."""
     with transaction(conn, immediate=True):
         row = conn.execute(
             """
-            SELECT intent_id, status, claim_generation
-            FROM execution_intents
-            WHERE (status = 'PENDING' OR (status = 'DISPATCHED' AND lease_expires_at <= :now))
-              AND (:tid IS NULL OR transformation_id = :tid)
-              AND (:intent IS NULL OR intent_id = :intent)
-            ORDER BY created_at ASC LIMIT 1
+            UPDATE intents SET worker_id = :worker, lease_expires_at = :expires,
+                status = CASE WHEN kind = 'execution' THEN 'DISPATCHED' ELSE 'RUNNING' END,
+                claim_generation = claim_generation + 1
+            WHERE intent_id = (
+                SELECT intent_id FROM intents WHERE kind = :kind
+                  AND (status = 'PENDING' OR (status = 'DISPATCHED' AND lease_expires_at <= :now))
+                  AND (:tid IS NULL OR transformation_id = :tid)
+                  AND (:intent IS NULL OR intent_id = :intent)
+                ORDER BY created_at LIMIT 1
+            )
+            RETURNING intent_id, claim_generation
             """,
-            {"now": now_iso, "tid": transformation_id, "intent": intent_id},
+            {
+                "worker": worker_id,
+                "expires": (now + timedelta(seconds=lease_seconds)).isoformat(),
+                "kind": kind,
+                "now": now.isoformat(),
+                "tid": transformation_id,
+                "intent": intent_id,
+            },
         ).fetchone()
         if row is None:
             return None
-        cand_id, cand_status, cand_gen = row
-
-        if cand_status == "DISPATCHED":
-            # Reclaim abandoned RUNNING/PENDING attempt(s): settle remaining reserve as uncertain.
-            conn.execute(
-                """
-                UPDATE execution_attempts
-                SET state = 'FAILED',
-                    uncertain_spend_micros = uncertain_spend_micros + reserved_budget_micros,
-                    reserved_budget_micros = 0,
-                    error_message = COALESCE(
-                        error_message, 'Execution lease expired (worker crash or stall)'
-                    ),
-                    finished_at = ?
-                WHERE execution_intent_id = ? AND state IN ('PENDING', 'RUNNING')
-                """,
-                (now_iso, cand_id),
-            )
-
-        cur = conn.execute(
-            """
-            UPDATE execution_intents
-            SET status = 'DISPATCHED',
-                claimed_by = ?,
-                lease_expires_at = ?,
-                claim_generation = claim_generation + 1
-            WHERE intent_id = ?
-              AND claim_generation = ?
-              AND (status = 'PENDING' OR (status = 'DISPATCHED' AND lease_expires_at <= ?))
-            """,
-            (worker_id, exp_iso, cand_id, cand_gen, now_iso),
-        )
-        if cur.rowcount != 1:
-            return None
-        return get_execution_intent(conn, cand_id)
+        selected, generation = row
+        if kind == "execution" and generation > 1:
+            _expire_work(conn, now.isoformat(), execution_id=selected)
+        return str(selected)
 
 
 def renew_execution_intent_lease(
@@ -1139,23 +1175,43 @@ def renew_execution_intent_lease(
     now: datetime | None = None,
 ) -> None:
     """Extend active worker lease iff caller holds current claim_generation."""
-    exp_iso = ((now or utc_now()) + timedelta(seconds=lease_seconds)).isoformat()
+    _renew_lease(conn, intent_id, "execution", worker_id, claim_generation, lease_seconds, now)
+
+
+def renew_acceptance_intent_lease(
+    conn: sqlite3.Connection,
+    eval_intent_id: str,
+    *,
+    worker_id: str,
+    claim_generation: int,
+    lease_seconds: float,
+    now: datetime | None = None,
+) -> None:
+    _renew_lease(
+        conn, eval_intent_id, "acceptance", worker_id, claim_generation, lease_seconds, now
+    )
+
+
+def _renew_lease(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    kind: str,
+    worker_id: str,
+    generation: int,
+    seconds: float,
+    now: datetime | None,
+) -> None:
+    expires = (now or utc_now()) + timedelta(seconds=seconds)
     cur = conn.execute(
         """
-        UPDATE execution_intents
-        SET lease_expires_at = ?
-        WHERE intent_id = ?
-          AND status = 'DISPATCHED'
-          AND claimed_by = ?
-          AND claim_generation = ?
+        UPDATE intents SET lease_expires_at = ?
+        WHERE intent_id = ? AND kind = ? AND status IN ('DISPATCHED', 'RUNNING')
+          AND worker_id = ? AND claim_generation = ?
         """,
-        (exp_iso, intent_id, worker_id, claim_generation),
+        (expires.isoformat(), intent_id, kind, worker_id, generation),
     )
     if cur.rowcount != 1:
-        raise StaleOwnershipError(
-            f"Cannot renew lease for {intent_id}: lost ownership "
-            f"(worker_id={worker_id}, claim_generation={claim_generation})"
-        )
+        raise StaleOwnershipError(f"Cannot renew lease for {intent_id}: lost ownership")
 
 
 def update_execution_intent_status(
@@ -1168,9 +1224,9 @@ def update_execution_intent_status(
 ) -> None:
     cur = conn.execute(
         """
-        UPDATE execution_intents SET status = :status
-        WHERE intent_id = :intent
-          AND (:worker IS NULL OR claimed_by = :worker)
+        UPDATE intents SET status = :status
+        WHERE kind = 'execution' AND intent_id = :intent
+          AND (:worker IS NULL OR worker_id = :worker)
           AND (:generation IS NULL OR claim_generation = :generation)
         """,
         {
@@ -1514,12 +1570,12 @@ def get_latest_attempt_for_plan(
 def create_publication_intent(conn: sqlite3.Connection, intent: PublicationIntent) -> None:
     conn.execute(
         """
-        INSERT INTO publication_intents(
-            publication_id, transformation_id, release_id, authorisation_id,
+        INSERT INTO intents(
+            kind, intent_id, transformation_id, release_id, authorisation_id,
             authorisation_kind, execution_plan_id, execution_attempt_id,
-            expected_generation, status, created_by, created_at, reconciled_at
+            expected_generation, status, created_by, created_at, finished_at
         ) VALUES (
-            :publication_id, :transformation_id, :release_id, :authorisation_id,
+            'publication', :publication_id, :transformation_id, :release_id, :authorisation_id,
             :authorisation_kind, :execution_plan_id, :execution_attempt_id,
             :expected_generation, :status, :created_by, :created_at, :reconciled_at
         )
@@ -1537,9 +1593,8 @@ def update_publication_intent_status(
 ) -> None:
     conn.execute(
         """
-        UPDATE publication_intents
-        SET status = ?, reconciled_at = ?
-        WHERE publication_id = ?
+        UPDATE intents SET status = ?, finished_at = ?
+        WHERE kind = 'publication' AND intent_id = ?
         """,
         (status, utc_now().isoformat(), publication_id),
     )

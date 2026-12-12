@@ -24,6 +24,7 @@ from semanticops.domain.models import (  # noqa: E402
     local_identities,
 )
 from semanticops.persistence import duckdb_dp  # noqa: E402
+from semanticops.services.worker import ExecutionWorker  # noqa: E402
 from semanticops.services.workflow import (  # noqa: E402
     FaultInjector,
     SemanticOpsService,
@@ -456,12 +457,84 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory for local SQLite, DuckDB, and MLflow state",
     )
 
+    wrk_p = sub.add_parser(
+        "worker",
+        help="Run durable execution worker (headlessly claims intents, materialises & publishes)",
+    )
+    wrk_p.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path(".semanticops_demo"),
+        help="Directory for local SQLite, DuckDB, and MLflow state",
+    )
+    wrk_p.add_argument(
+        "--once",
+        action="store_true",
+        help="Process at most one claimable intent and exit",
+    )
+    wrk_p.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.5,
+        help="Polling interval in seconds when running continuously",
+    )
+    wrk_p.add_argument(
+        "--worker-id",
+        type=str,
+        default=None,
+        help="Optional explicit worker identifier",
+    )
+    wrk_p.add_argument(
+        "--lease-seconds",
+        type=float,
+        default=60.0,
+        help="Lease duration in seconds per claim/heartbeat",
+    )
+    wrk_p.add_argument(
+        "--no-mlflow",
+        action="store_true",
+        help="Disable local MLflow logging in worker process",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         if args.failures:
             run_milestone_b_failures_demo(args.data_dir, enable_mlflow=not args.no_mlflow)
         else:
             run_milestone_a_demo(args.data_dir, enable_mlflow=not args.no_mlflow)
+        return 0
+    if args.command == "worker":
+        data_dir: Path = args.data_dir
+        svc = SemanticOpsService(
+            cp_db_path=data_dir / "control_plane.sqlite",
+            dp_db_path=data_dir / "data_plane.duckdb",
+            datasets_dir=_repo_root() / "datasets",
+            mlflow_dir=None if args.no_mlflow else (data_dir / "mlruns"),
+        )
+        try:
+            worker = ExecutionWorker(
+                svc,
+                worker_id=args.worker_id,
+                lease_seconds=float(args.lease_seconds),
+            )
+            if args.once:
+                res = worker.process_once()
+                if res.claimed:
+                    print(
+                        f"Worker {worker.worker_id} processed intent={res.intent_id} "
+                        f"gen={res.claim_generation} attempt={res.attempt_id} "
+                        f"published_gen={res.published_generation} "
+                        f"reconciled={res.reconciled_existing_publication}"
+                    )
+                else:
+                    print(f"Worker {worker.worker_id}: no pending/expired intents.")
+                return 0
+            print(f"Worker {worker.worker_id} polling {data_dir} every {args.poll_interval}s...")
+            worker.run_forever(poll_interval=float(args.poll_interval))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            svc.close()
         return 0
     if args.command == "ui":
         app_path = Path(__file__).resolve().parent / "ui" / "app.py"

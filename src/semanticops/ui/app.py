@@ -21,7 +21,8 @@ from semanticops.domain.models import (
 )
 from semanticops.inference.fake import UnsupportedConfigurationError
 from semanticops.persistence import duckdb_dp, sqlite_cp
-from semanticops.services.workflow import SemanticOpsService, load_source_jsonl
+from semanticops.services.worker import SharedLocalRuntime, get_shared_local_runtime
+from semanticops.services.workflow import load_source_jsonl
 
 DEFAULT_PROMPT = (
     "Classify customer conversation sentiment.\n"
@@ -44,24 +45,31 @@ def _parse_data_dir() -> Path:
     return Path(args.data_dir)
 
 
-def _get_service(data_dir: Path) -> SemanticOpsService:
+@st.cache_resource
+def _get_runtime(data_dir_str: str) -> SharedLocalRuntime:
+    """Own single process DuckDB connection + singleton background worker thread."""
     root = _repo_root()
-    svc = SemanticOpsService(
+    data_dir = Path(data_dir_str)
+    runtime = get_shared_local_runtime(
         cp_db_path=data_dir / "control_plane.sqlite",
         dp_db_path=data_dir / "data_plane.duckdb",
         datasets_dir=root / "datasets",
         mlflow_dir=data_dir / "mlruns",
     )
-    contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
-    ids = local_identities()
+    svc = runtime.open_request_service()
     try:
-        sqlite_cp.get_latest_contract(svc.cp_conn, contract.transformation_id)
-    except KeyError:
-        svc.register_contract(ids["carol"], contract)
-        svc.seed_source_data(
-            ids["carol"], load_source_jsonl(root / "datasets" / "source_conversations.jsonl")
-        )
-    return svc
+        contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
+        ids = local_identities()
+        try:
+            sqlite_cp.get_latest_contract(svc.cp_conn, contract.transformation_id)
+        except KeyError:
+            svc.register_contract(ids["carol"], contract)
+            svc.seed_source_data(
+                ids["carol"], load_source_jsonl(root / "datasets" / "source_conversations.jsonl")
+            )
+    finally:
+        svc.close()
+    return runtime
 
 
 def main() -> None:
@@ -69,7 +77,8 @@ def main() -> None:
     st.title("SemanticOps — Governed Semantics Lifecycle")
 
     data_dir = _parse_data_dir()
-    svc = _get_service(data_dir)
+    runtime = _get_runtime(str(data_dir.resolve()))
+    svc = runtime.open_request_service()
     try:
         identities = local_identities()
         actor_key = st.sidebar.selectbox(
@@ -81,6 +90,10 @@ def main() -> None:
         )
         actor = identities[actor_key]
         st.sidebar.caption(f"Data directory: `{data_dir}`")
+        st.sidebar.caption(
+            f"Background worker `{runtime.worker_id}`: "
+            f"{'running' if runtime.is_alive() else 'stopped'}"
+        )
 
         tid = "customer_sentiment"
         contract = sqlite_cp.get_latest_contract(svc.cp_conn, tid)
@@ -219,8 +232,13 @@ def main() -> None:
                     )
 
         with reviewer_tab:
-            st.subheader("Submitted & Approved Manifests")
+            hdr_left, hdr_right = st.columns([4, 1])
+            hdr_left.subheader("Submitted & Approved Manifests")
+            if hdr_right.button("Refresh Status"):
+                st.rerun()
+
             manifests = sqlite_cp.list_manifests(svc.cp_conn, tid)
+            all_intents = sqlite_cp.list_execution_intents(svc.cp_conn, tid)
             if not manifests:
                 st.info("No manifests submitted yet.")
             for m in manifests:
@@ -259,13 +277,34 @@ def main() -> None:
                             f"**Budget:** `${rev_plan.authorised_budget_usd:.2f}` | "
                             f"**Expected Gen:** `{rev_plan.expected_publication_generation}`"
                         )
+                        plan_intents = [
+                            i for i in all_intents if i.execution_plan_id == rev_plan.plan_id
+                        ]
+                        latest_att = sqlite_cp.get_latest_attempt_for_plan(
+                            svc.cp_conn, rev_plan.plan_id
+                        )
+                        if plan_intents:
+                            pi = plan_intents[0]
+                            st.write(
+                                f"**Execution Intent:** `{pi.intent_id}` | "
+                                f"**Status:** `{pi.status}` | "
+                                f"**Worker:** `{pi.claimed_by or 'unclaimed'}` "
+                                f"(gen `{pi.claim_generation}`)"
+                            )
+                        if latest_att is not None:
+                            st.write(
+                                f"**Latest Attempt:** `{latest_att.attempt_id}` | "
+                                f"**State:** `{latest_att.state.value}` | "
+                                f"**Spend:** `${latest_att.recorded_spend_usd:.5f}` "
+                                f"(uncertain `${latest_att.uncertain_spend_usd:.5f}`)"
+                            )
 
                     reason = st.text_input(
                         "Review decision reason",
                         value="Approved after aggregate acceptance review",
                         key=f"reason_{m.release_id}",
                     )
-                    r1, r2, r3 = st.columns(3)
+                    r1, r2 = st.columns(2)
                     try:
                         if m.state == ManifestState.SUBMITTED and ev and rev_plan:
                             if r1.button("Approve", key=f"app_{m.release_id}"):
@@ -276,27 +315,25 @@ def main() -> None:
                                     evidence_id=ev.evidence_id,
                                     reason=reason,
                                 )
+                                runtime.notify_work()
                                 st.success(
-                                    f"Approved ({auth.authorisation_id}); "
-                                    f"intent {intent.intent_id} created."
+                                    f"Approved ({auth.authorisation_id}); queued automatic "
+                                    f"execution & publication (intent={intent.intent_id}). "
+                                    "Click Refresh Status to view progress."
                                 )
                             if r2.button("Reject", key=f"rej_{m.release_id}"):
                                 svc.reject_manifest(actor, release_id=m.release_id, reason=reason)
                                 st.warning(f"Rejected {m.release_id}")
-                        if m.state == ManifestState.APPROVED and rev_plan:
-                            if r3.button("Materialise & Publish", key=f"pub_{m.release_id}"):
-                                intents = [
-                                    i
-                                    for i in sqlite_cp.list_execution_intents(svc.cp_conn, tid)
-                                    if i.execution_plan_id == rev_plan.plan_id
-                                ]
-                                att = svc.run_materialisation_for_intent(
-                                    actor, intent_id=intents[0].intent_id
+                        elif m.state == ManifestState.APPROVED:
+                            if pub is not None and pub.release_id == m.release_id:
+                                st.info(
+                                    f"Published as generation {pub.generation} "
+                                    f"(no further manual action required)."
                                 )
-                                new_pub = svc.publish_attempt(actor, attempt_id=att.attempt_id)
-                                st.success(
-                                    f"Published generation {new_pub.generation} "
-                                    f"(release={new_pub.release_id})"
+                            else:
+                                st.info(
+                                    "Approved — automatic background worker is materialising "
+                                    "and publishing this release."
                                 )
                     except (
                         AuthorizationError,

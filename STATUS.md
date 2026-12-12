@@ -10,8 +10,11 @@ module. The suite does not drive the UI.
 
 - The [lifecycle machine](tests/test_lifecycle.py) runs single-threaded actions against isolated
   SQLite and DuckDB stores. It checks [SQL invariants](src/semanticops/domain/invariants.py)
-  after each step, including restarts, corrections, erasure and rollback. A simulated timeout
-  on the fourth rollback call left three calls charged, one uncertain and publication unchanged.
+  after each step. An interrupted submission can resume after edits or another publication.
+  Hypothesis checks that only a change of generation requires a new plan for the same draft.
+- [Spend properties](tests/regression/test_confirmed_defects.py) compare the ledger with simulated
+  provider receipts. A timeout on the fourth rollback call left three calls charged, one uncertain
+  and publication unchanged. Separate thread races check approval, reservations and rate limits.
 - The demos exercised review, materialisation, publication, retries, budget exhaustion and recovery
   after a data-plane commit. The classifier is deterministic, the conversations are synthetic,
   the actors are fixtures and DuckDB history simulates source versions.

@@ -250,7 +250,7 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
 
         # 1. Mid-materialisation crash + mid-run source correction, late arrival, erasure.
-        def interrupt_after_first_chunk(*args: object, **kwargs: object) -> object:
+        def interrupt_after_first_chunk(*_args: object, **_kwargs: object) -> object:
             if reservation.call_count == 1:
                 return DEFAULT
             duckdb_dp.update_source_conversation(

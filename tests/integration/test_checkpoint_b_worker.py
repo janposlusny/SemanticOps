@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -426,10 +426,9 @@ def test_worker_crash_after_publication_commit_reconciles_cleanly(tmp_path: Path
         # inference calls!
         w2 = ExecutionWorker(svc, worker_id="wrk_reconciler", lease_seconds=60.0)
 
-        def _must_not_call(*args: object, **kwargs: object) -> InferenceResult:
-            raise AssertionError("Inference must NOT re-run for already-published plan!")
-
-        res2 = w2.process_once(classify_fn=_must_not_call, now=t0 + timedelta(seconds=120))
+        classify = Mock(side_effect=AssertionError("Already published"))
+        res2 = w2.process_once(classify_fn=classify, now=t0 + timedelta(seconds=120))
+        classify.assert_not_called()
         assert res2.claimed is True
         assert res2.claim_generation == 2
         assert res2.attempt_id == att_before.attempt_id

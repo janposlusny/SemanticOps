@@ -1,28 +1,16 @@
-"""Regression tests for defects confirmed during independent review (Checkpoint A).
-
-These reproduce the scenarios Claude ran against commit 114e3ead. Tests marked
-``xfail(strict=True)`` fail on the current implementation by design. When a fix
-lands, the strict xfail turns into an unexpected pass: remove the marker then.
-No confirmed defect may remain marked xfail at the end of Checkpoint A.
-
-Injection points (``sqlite_cp.save_authorisation``, ``classify_fn``) reflect the
-current code. If a fix moves or merges them, keep an equivalent fault injection
-rather than deleting the scenario.
-
-Budget assertions go through the existing ledger read paths
-(``get_daily_production_spend_dp``, ``get_plan_budget_summary``). If uncertain
-expenditure gets its own column, those read paths must include it, so these
-tests stay valid.
-"""
+"""Regression tests for defects confirmed during independent review."""
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -59,16 +47,20 @@ from semanticops.services.workflow import SemanticOpsService, load_source_jsonl
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _open_service(tmp_path: Path) -> SemanticOpsService:
+    return SemanticOpsService(
+        cp_db_path=tmp_path / "cp.sqlite",
+        dp_db_path=tmp_path / "dp.duckdb",
+        datasets_dir=ROOT / "datasets",
+    )
+
+
 def _submitted(
     tmp_path: Path,
 ) -> tuple[SemanticOpsService, TransformationContract, dict[str, Any], Any, Any, Any]:
     contract = TransformationContract.from_yaml(ROOT / "contracts" / "customer_sentiment.yaml")
     ids = local_identities()
-    svc = SemanticOpsService(
-        cp_db_path=tmp_path / "cp.sqlite",
-        dp_db_path=tmp_path / "dp.duckdb",
-        datasets_dir=ROOT / "datasets",
-    )
+    svc = _open_service(tmp_path)
     svc.register_contract(ids["carol"], contract)
     svc.seed_source_data(
         ids["carol"], load_source_jsonl(ROOT / "datasets" / "source_conversations.jsonl")
@@ -118,128 +110,56 @@ def _published_with_new_records(
 # ---------------------------------------------------------------------------
 
 
-def test_a_failed_authorisation_save_leaves_no_partial_approval(tmp_path: Path) -> None:
-    svc, contract, ids, manifest, evidence, plan = _submitted(tmp_path)
-    try:
-        with mock.patch.object(
-            sqlite_cp, "save_authorisation", side_effect=RuntimeError("injected")
-        ):
-            with pytest.raises(RuntimeError, match="injected"):
-                svc.approve_manifest(
-                    ids["bob"],
-                    release_id=manifest.release_id,
-                    plan_id=plan.plan_id,
-                    evidence_id=evidence.evidence_id,
-                    reason="first attempt",
-                )
-
-        # No partial approval survives.
-        assert (
-            sqlite_cp.get_manifest(svc.cp_conn, manifest.release_id).state
-            == ManifestState.SUBMITTED
-        )
-        assert sqlite_cp.get_authorisation_for_plan(svc.cp_conn, plan.plan_id) is None
-        assert sqlite_cp.list_execution_intents(svc.cp_conn, contract.transformation_id) == []
-
-        # Retrying succeeds and yields exactly one authorisation and one intent.
-        svc.approve_manifest(
-            ids["bob"],
-            release_id=manifest.release_id,
-            plan_id=plan.plan_id,
-            evidence_id=evidence.evidence_id,
-            reason="retry",
-        )
-        assert (
-            sqlite_cp.get_manifest(svc.cp_conn, manifest.release_id).state == ManifestState.APPROVED
-        )
-        assert sqlite_cp.get_authorisation_for_plan(svc.cp_conn, plan.plan_id) is not None
-        assert len(sqlite_cp.list_execution_intents(svc.cp_conn, contract.transformation_id)) == 1
-        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
-    finally:
-        svc.close()
-
-
 @pytest.mark.parametrize(
-    "fail_target",
+    "fault",
     [
-        "update_manifest_state",
-        "save_authorisation",
-        "create_execution_intent",
-        "record_audit_event",
+        "AFTER UPDATE ON manifests",
+        "BEFORE INSERT ON authorisations",
+        "AFTER INSERT ON authorisations",
+        "AFTER INSERT ON intents",
+        "AFTER INSERT ON audit_events",
     ],
 )
-def test_a_atomic_approval_rolls_back_all_constituent_writes(
-    tmp_path: Path, fail_target: str
-) -> None:
-    """Inject a post-write fault in every constituent operation and verify full rollback."""
+def test_a_atomic_approval_rolls_back_all_constituent_writes(tmp_path: Path, fault: str) -> None:
     svc, contract, ids, manifest, evidence, plan = _submitted(tmp_path)
-    try:
-        orig_fn = getattr(sqlite_cp, fail_target)
+    tid = contract.transformation_id
+    approve = partial(
+        SemanticOpsService.approve_manifest,
+        actor=ids["bob"],
+        release_id=manifest.release_id,
+        plan_id=plan.plan_id,
+        evidence_id=evidence.evidence_id,
+    )
+    with closing(svc):
+        with closing(_open_service(tmp_path)) as writer:
+            trigger = Path(__file__).with_name("fail_approval.sql").read_text()
+            writer.cp_conn.execute(trigger.format(fault=fault))
+            with pytest.raises(sqlite3.IntegrityError, match="injected approval failure"):
+                approve(writer, reason="first attempt")
+            assert not writer.cp_conn.in_transaction
 
-        def _write_then_fail(*args: Any, **kwargs: Any) -> Any:
-            orig_fn(*args, **kwargs)
-            raise RuntimeError(f"injected failure after {fail_target}")
-
-        with mock.patch.object(sqlite_cp, fail_target, side_effect=_write_then_fail):
-            with pytest.raises(RuntimeError, match=f"injected failure after {fail_target}"):
-                svc.approve_manifest(
-                    ids["bob"],
-                    release_id=manifest.release_id,
-                    plan_id=plan.plan_id,
-                    evidence_id=evidence.evidence_id,
-                    reason="faulted approval",
-                )
-
-        assert not svc.cp_conn.in_transaction
-        assert (
-            sqlite_cp.get_manifest(svc.cp_conn, manifest.release_id).state
-            == ManifestState.SUBMITTED
+        cp = svc.cp_conn
+        assert sqlite_cp.get_manifest(cp, manifest.release_id).state == ManifestState.SUBMITTED
+        assert sqlite_cp.get_authorisation_for_plan(cp, plan.plan_id) is None
+        assert sqlite_cp.list_execution_intents(cp, tid) == []
+        assert all(
+            e.event_type != "MANIFEST_APPROVED" for e in sqlite_cp.list_audit_events(cp, tid)
         )
-        assert sqlite_cp.get_authorisation_for_plan(svc.cp_conn, plan.plan_id) is None
-        assert sqlite_cp.list_execution_intents(svc.cp_conn, contract.transformation_id) == []
-        approved_audits = [
-            e
-            for e in sqlite_cp.list_audit_events(svc.cp_conn, contract.transformation_id)
-            if e.event_type == "MANIFEST_APPROVED"
+
+        auth, intent = approve(svc, reason="retry")
+        assert approve(svc, reason="replay") == (auth, intent)
+        assert sqlite_cp.get_manifest(cp, manifest.release_id).state == ManifestState.APPROVED
+        assert sqlite_cp.get_authorisation_for_plan(cp, plan.plan_id) == auth
+        assert sqlite_cp.list_execution_intents(cp, tid) == [intent]
+        [event] = [
+            e for e in sqlite_cp.list_audit_events(cp, tid) if e.event_type == "MANIFEST_APPROVED"
         ]
-        assert approved_audits == []
-
-        # Retry succeeds with strictly 1 authorisation, 1 intent, 1 approval audit event.
-        auth, intent = svc.approve_manifest(
-            ids["bob"],
-            release_id=manifest.release_id,
-            plan_id=plan.plan_id,
-            evidence_id=evidence.evidence_id,
-            reason="clean retry",
-        )
-        assert (
-            sqlite_cp.get_manifest(svc.cp_conn, manifest.release_id).state == ManifestState.APPROVED
-        )
-        assert sqlite_cp.get_authorisation_for_plan(svc.cp_conn, plan.plan_id) == auth
-        assert len(sqlite_cp.list_execution_intents(svc.cp_conn, contract.transformation_id)) == 1
-        approved_audits_after = [
-            e
-            for e in sqlite_cp.list_audit_events(svc.cp_conn, contract.transformation_id)
-            if e.event_type == "MANIFEST_APPROVED" and e.object_id == manifest.release_id
-        ]
-        [event] = approved_audits_after
+        assert event.object_id == manifest.release_id
         assert event.event_id and event.actor_user_id == ids["bob"].user_id
         assert event.actor_email == ids["bob"].email
         assert event.acting_principal != event.actor_user_id
         assert auth.authorisation_id in event.details_json
-        # Repeat call returns exact same auth and intent idempotently.
-        auth2, intent2 = svc.approve_manifest(
-            ids["bob"],
-            release_id=manifest.release_id,
-            plan_id=plan.plan_id,
-            evidence_id=evidence.evidence_id,
-            reason="idempotent replay",
-        )
-        assert auth2.authorisation_id == auth.authorisation_id
-        assert intent2.intent_id == intent.intent_id
-        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
-    finally:
-        svc.close()
+        assert_invariants(cp, svc.dp_conn, contract)
 
 
 def test_a_concurrent_approvals_yield_single_authorisation_and_intent(tmp_path: Path) -> None:

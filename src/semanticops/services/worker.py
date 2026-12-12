@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +14,6 @@ from semanticops.domain.models import (
     ActorContext,
     AttemptState,
     ExecutionIntent,
-    InferenceConfig,
     ManifestState,
     PublicationRecord,
     Role,
@@ -24,10 +22,9 @@ from semanticops.domain.models import (
     TransformationManifest,
     local_identities,
 )
-from semanticops.inference.fake import InferenceResult
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.persistence.duckdb_dp import PublicationConflictError
-from semanticops.services.workflow import FaultInjector, SemanticOpsService, SimulatedCrashError
+from semanticops.services.workflow import Classifier, SemanticOpsService
 
 
 @dataclass(frozen=True)
@@ -108,8 +105,7 @@ class ExecutionWorker:
         transformation_id: str | None = None,
         intent_id: str | None = None,
         chunk_size: int = 5,
-        faults: FaultInjector | None = None,
-        classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
+        classify_fn: Classifier | None = None,
         now: datetime | None = None,
     ) -> WorkerResult:
         """Reconcile uncertain publications, atomically claim next intent, and execute+publish."""
@@ -163,7 +159,6 @@ class ExecutionWorker:
                 self.actor,
                 intent_id=claimed.intent_id,
                 chunk_size=chunk_size,
-                faults=faults,
                 classify_fn=classify_fn,
                 worker_id=self.worker_id,
                 claim_generation=claimed.claim_generation,
@@ -184,13 +179,9 @@ class ExecutionWorker:
             pub = self.svc.publish_attempt(
                 self.actor,
                 attempt_id=attempt.attempt_id,
-                faults=faults,
                 worker_id=self.worker_id,
                 claim_generation=claimed.claim_generation,
             )
-        except SimulatedCrashError as exc:
-            # Leave the claim dispatched so the next worker can reconcile after expiry.
-            return replace(result, error_message=str(exc))
         except StaleOwnershipError as exc:
             return replace(result, stale_ownership_lost=True, error_message=str(exc))
         except (PublicationConflictError, StateTransitionError) as exc:

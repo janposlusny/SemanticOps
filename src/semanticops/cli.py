@@ -8,6 +8,7 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import DEFAULT, patch
 
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
@@ -19,12 +20,10 @@ from semanticops.domain.models import (
     TransformationContract,
     local_identities,
 )
-from semanticops.persistence import duckdb_dp
+from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
 from semanticops.services.workflow import (
-    FaultInjector,
     SemanticOpsService,
-    SimulatedCrashError,
     load_source_jsonl,
 )
 
@@ -251,39 +250,39 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
 
         # 1. Mid-materialisation crash + mid-run source correction, late arrival, erasure.
-        mutations_done = False
+        def interrupt_after_first_chunk(*args: object, **kwargs: object) -> object:
+            if reservation.call_count == 1:
+                return DEFAULT
+            duckdb_dp.update_source_conversation(
+                svc.dp_conn,
+                conversation_id="conv_015",
+                language="cs",
+                text="Nakonec se objednávka úplně rozpadla a podpora mlčí. Velké zklamání.",
+            )
+            duckdb_dp.insert_late_arrival(
+                svc.dp_conn,
+                conversation_id="conv_021",
+                language="en",
+                text="Quick delivery and super helpful support, thank you!",
+            )
+            duckdb_dp.erase_source_conversation(svc.dp_conn, conversation_id="conv_019")
+            print(
+                "[Failure 1a/3] Injected mid-run correction (conv_015), late arrival "
+                "(conv_021), and GDPR erasure (conv_019) while materialisation running."
+            )
 
-        def _mutate_mid_run(chunk_idx: int) -> None:
-            nonlocal mutations_done
-            if chunk_idx == 1 and not mutations_done:
-                mutations_done = True
-                duckdb_dp.update_source_conversation(
-                    svc.dp_conn,
-                    conversation_id="conv_015",
-                    language="cs",
-                    text="Nakonec se objednávka úplně rozpadla a podpora mlčí. Velké zklamání.",
-                )
-                duckdb_dp.insert_late_arrival(
-                    svc.dp_conn,
-                    conversation_id="conv_021",
-                    language="en",
-                    text="Quick delivery and super helpful support, thank you!",
-                )
-                duckdb_dp.erase_source_conversation(svc.dp_conn, conversation_id="conv_019")
-                print(
-                    "[Failure 1a/3] Injected mid-run correction (conv_015), late arrival "
-                    "(conv_021), and GDPR erasure (conv_019) while materialisation running."
-                )
+            raise InterruptedError("Simulated crash after first chunk")
 
         try:
-            svc.run_materialisation_for_intent(
-                exec_sp,
-                intent_id=i2.intent_id,
-                chunk_size=5,
-                faults=FaultInjector(crash_after_chunks=1, on_after_chunk=_mutate_mid_run),
-            )
-            raise AssertionError("Expected SimulatedCrashError mid-materialisation")
-        except SimulatedCrashError as exc:
+            with patch.object(
+                sqlite_cp,
+                "reserve_additional_chunk_budget",
+                wraps=sqlite_cp.reserve_additional_chunk_budget,
+                side_effect=interrupt_after_first_chunk,
+            ) as reservation:
+                svc.run_materialisation_for_intent(exec_sp, intent_id=i2.intent_id, chunk_size=5)
+            raise AssertionError("Expected interruption mid-materialisation")
+        except InterruptedError as exc:
             assert_invariants(svc.cp_conn, svc.dp_conn, contract)
             committed = duckdb_dp.get_committed_result_keys(
                 svc.dp_conn, contract.transformation_id, m2.release_id
@@ -325,13 +324,16 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
 
         # 1c & 2b. Crash between publication_history commit (Gen 2) and CP confirmation + reconcile.
         try:
-            svc.publish_attempt(
-                carol,
-                attempt_id=att2.attempt_id,
-                faults=FaultInjector(crash_after_publication_write=True),
-            )
-            raise AssertionError("Expected SimulatedCrashError after publication write")
-        except SimulatedCrashError as exc:
+            with patch.object(
+                sqlite_cp,
+                "update_publication_intent_status",
+                side_effect=InterruptedError(
+                    "Simulated crash after DP commit before CP confirmation"
+                ),
+            ):
+                svc.publish_attempt(carol, attempt_id=att2.attempt_id)
+            raise AssertionError("Expected interruption after publication write")
+        except InterruptedError as exc:
             pending_pub = duckdb_dp.get_current_publication(svc.dp_conn, contract.transformation_id)
             assert pending_pub is not None and pending_pub.generation == 2
             reconciled = svc.reconcile_publication_intent(

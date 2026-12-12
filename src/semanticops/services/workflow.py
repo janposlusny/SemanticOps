@@ -79,22 +79,6 @@ from semanticops.pipeline import (
 Classifier = Callable[[str, str, str, InferenceConfig], InferenceResult]
 
 
-class SimulatedCrashError(RuntimeError):
-    """Raised by FaultInjector to simulate a process crash at a cross-store boundary."""
-
-
-@dataclass
-class FaultInjector:
-    """Explicit fault-injection hooks for Milestone B cross-store failure testing."""
-
-    crash_after_claim: bool = False
-    crash_after_chunks: int | None = None
-    fail_before_publication_write: bool = False
-    crash_after_publication_write: bool = False
-    on_after_chunk: Callable[[int], None] | None = None
-    on_before_write_results: Callable[[int], None] | None = None
-
-
 @dataclass(frozen=True)
 class EvalDatasetRow:
     record_id: str
@@ -1174,7 +1158,6 @@ class SemanticOpsService:
         *,
         intent_id: str,
         chunk_size: int = 5,
-        faults: FaultInjector | None = None,
         classify_fn: Classifier | None = None,
         worker_id: str | None = None,
         claim_generation: int | None = None,
@@ -1182,18 +1165,15 @@ class SemanticOpsService:
     ) -> ExecutionAttempt:
         """Execute chunked materialisation from durable intent using frozen manifest fields."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
-        faults = faults or FaultInjector()
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
-        if worker_id is not None and claim_generation is not None:
-            sqlite_cp.assert_execution_intent_ownership(
-                self.cp_conn,
-                intent.intent_id,
-                worker_id=worker_id,
-                claim_generation=claim_generation,
-            )
-            if faults.crash_after_claim:
-                raise SystemExit(f"Simulated hard crash right after claiming {intent.intent_id}")
 
+        def check_ownership() -> None:
+            if worker_id is not None and claim_generation is not None:
+                sqlite_cp.assert_execution_intent_ownership(
+                    self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
+                )
+
+        check_ownership()
         plan = sqlite_cp.get_execution_plan(self.cp_conn, intent.execution_plan_id)
         manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
         resolved = ResolvedRelease.from_manifest(manifest)
@@ -1309,22 +1289,6 @@ class SemanticOpsService:
                 expected_claim_generation=claim_generation,
             )
 
-        def before_write(index: int) -> None:
-            if faults.on_before_write_results is not None:
-                faults.on_before_write_results(index)
-            if worker_id is not None and claim_generation is not None:
-                sqlite_cp.assert_execution_intent_ownership(
-                    self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
-                )
-
-        def after_chunk(completed: int) -> None:
-            if faults.on_after_chunk is not None:
-                faults.on_after_chunk(completed)
-            if faults.crash_after_chunks is not None and completed >= faults.crash_after_chunks:
-                raise SimulatedCrashError(
-                    f"Simulated crash after chunk {completed} during {attempt.attempt_id}"
-                )
-
         try:
             result = run_chunks(
                 self.dp_conn,
@@ -1335,8 +1299,7 @@ class SemanticOpsService:
                 classify_fn=partial(_classify_record, infer=infer),
                 reserve=reserve_chunk,
                 settle=settle_chunk,
-                before_write=before_write,
-                after_chunk=after_chunk,
+                check_ownership=check_ownership,
             )
             if result.stopped_by_cap:
                 return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
@@ -1420,7 +1383,6 @@ class SemanticOpsService:
         actor: ActorContext,
         *,
         attempt_id: str,
-        faults: FaultInjector | None = None,
         worker_id: str | None = None,
         claim_generation: int | None = None,
     ) -> PublicationRecord:
@@ -1465,20 +1427,12 @@ class SemanticOpsService:
         pub_record = self._prepare_publication(actor, manifest, auth, current_gen, attempt=attempt)
         publication_id = pub_record.publication_id
         try:
-            if faults is not None and faults.fail_before_publication_write:
-                raise SimulatedCrashError("Simulated transient failure before publication write")
             check_ownership()
             committed = duckdb_dp.commit_publication(self.dp_conn, pub_record)
             # Regenerate view from the newly published frozen manifest.
             duckdb_dp.ensure_current_results_view(self.dp_conn, manifest)
-            if faults is not None and faults.crash_after_publication_write:
-                raise SimulatedCrashError(
-                    f"Simulated crash after DP commit before CP confirmation ({publication_id})"
-                )
         except StaleOwnershipError:
             sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, "FAILED")
-            raise
-        except SimulatedCrashError:
             raise
         except Exception:
             found = duckdb_dp.lookup_publication_by_id(self.dp_conn, publication_id)

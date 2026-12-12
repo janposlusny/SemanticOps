@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -34,7 +35,6 @@ from semanticops.services.worker import (
     get_shared_local_runtime,
 )
 from semanticops.services.workflow import (
-    FaultInjector,
     SemanticOpsService,
     load_source_jsonl,
 )
@@ -198,8 +198,11 @@ def test_worker_crash_after_claiming_recovers_after_lease_expiry(tmp_path: Path)
     try:
         w1 = ExecutionWorker(svc, worker_id="wrk_crash_claim", lease_seconds=30.0)
         t0 = utc_now()
-        with pytest.raises(SystemExit):
-            w1.process_once(faults=FaultInjector(crash_after_claim=True), now=t0)
+        with (
+            patch.object(svc, "run_materialisation_for_intent", side_effect=SystemExit),
+            pytest.raises(SystemExit),
+        ):
+            w1.process_once(now=t0)
 
         stuck = sqlite_cp.get_execution_intent(svc.cp_conn, intent_id)
         assert stuck.status == "DISPATCHED"
@@ -407,13 +410,11 @@ def test_worker_crash_after_publication_commit_reconciles_cleanly(tmp_path: Path
     try:
         t0 = utc_now()
         w1 = ExecutionWorker(svc, worker_id="wrk_pub_crash", lease_seconds=30.0)
-        res1 = w1.process_once(
-            faults=FaultInjector(crash_after_publication_write=True),
-            now=t0,
-        )
-        assert res1.claimed is True
-        assert res1.error_message and "Simulated crash after DP commit" in res1.error_message
-        assert res1.published_generation is None
+        with (
+            patch.object(sqlite_cp, "update_publication_intent_status", side_effect=SystemExit),
+            pytest.raises(SystemExit),
+        ):
+            w1.process_once(now=t0)
         assert duckdb_dp.get_current_generation(svc.dp_conn, contract.transformation_id) == 1
         assert sqlite_cp.get_execution_intent(svc.cp_conn, intent_id).status == "DISPATCHED"
         assert len(sqlite_cp.list_pending_publication_intents(svc.cp_conn)) == 1

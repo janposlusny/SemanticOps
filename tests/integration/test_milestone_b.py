@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import DEFAULT, patch
 
 import pytest
 
@@ -40,9 +41,7 @@ from semanticops.pipeline import (
     run_production_batch,
 )
 from semanticops.services.workflow import (
-    FaultInjector,
     SemanticOpsService,
-    SimulatedCrashError,
     load_source_jsonl,
 )
 
@@ -253,12 +252,11 @@ def test_publication_fault_boundaries_and_reconciliation_after_later_pub(tmp_pat
         att2 = svc.run_materialisation_for_intent(ids["exec"], intent_id=i2.intent_id)
 
         # 1. Transient failure before DP write -> reconcile FAILED -> retry at same generation=1!
-        with pytest.raises(SimulatedCrashError):
-            svc.publish_attempt(
-                ids["carol"],
-                attempt_id=att2.attempt_id,
-                faults=FaultInjector(fail_before_publication_write=True),
-            )
+        with (
+            patch.object(duckdb_dp, "commit_publication", side_effect=SystemExit),
+            pytest.raises(SystemExit),
+        ):
+            svc.publish_attempt(ids["carol"], attempt_id=att2.attempt_id)
         pending_intents = svc.cp_conn.execute(
             "SELECT publication_id FROM publication_intents WHERE status = 'PENDING'"
         ).fetchall()
@@ -269,12 +267,11 @@ def test_publication_fault_boundaries_and_reconciliation_after_later_pub(tmp_pat
         assert rec_failed.status == "FAILED"
 
         # 2. Retry succeeds on DP write, then crashes BEFORE CP confirmation.
-        with pytest.raises(SimulatedCrashError):
-            svc.publish_attempt(
-                ids["carol"],
-                attempt_id=att2.attempt_id,
-                faults=FaultInjector(crash_after_publication_write=True),
-            )
+        with (
+            patch.object(sqlite_cp, "update_publication_intent_status", side_effect=SystemExit),
+            pytest.raises(SystemExit),
+        ):
+            svc.publish_attempt(ids["carol"], attempt_id=att2.attempt_id)
         gen2_pub = duckdb_dp.get_current_publication(svc.dp_conn, contract.transformation_id)
         assert gen2_pub is not None and gen2_pub.generation == 2
 
@@ -341,20 +338,20 @@ def test_mid_run_erasure_race_never_recreates_erased_results(tmp_path: Path) -> 
         )
 
         # Erase conv_018 AFTER chunk 1 while snapshot still contains conv_018 in chunks 2-4!
-        erased = False
+        reserve = sqlite_cp.reserve_additional_chunk_budget
 
-        def _erase_mid_run(chunk_idx: int) -> None:
-            nonlocal erased
-            if chunk_idx == 1 and not erased:
-                erased = True
+        def erase_before_second_chunk(*args: Any, **kwargs: Any) -> tuple[bool, float]:
+            if mocked.call_count == 2:
                 duckdb_dp.erase_source_conversation(svc.dp_conn, conversation_id="conv_018")
+            return reserve(*args, **kwargs)
 
-        att2 = svc.run_materialisation_for_intent(
-            ids["exec"],
-            intent_id=i2.intent_id,
-            chunk_size=5,
-            faults=FaultInjector(on_after_chunk=_erase_mid_run),
-        )
+        with patch.object(
+            sqlite_cp, "reserve_additional_chunk_budget", side_effect=erase_before_second_chunk
+        ) as mocked:
+            att2 = svc.run_materialisation_for_intent(
+                ids["exec"], intent_id=i2.intent_id, chunk_size=5
+            )
+        assert mocked.call_count >= 2
         assert att2.state == AttemptState.SUCCEEDED
         svc.publish_attempt(ids["carol"], attempt_id=att2.attempt_id)
 
@@ -404,13 +401,20 @@ def test_standing_production_cost_cap_enforced_before_call_and_in_library(
             )
 
         # Crash after chunk 1 (2 records): chunk 1's results AND spend must persist!
-        with pytest.raises(RuntimeError, match="Simulated crash"):
+        with (
+            patch.object(
+                duckdb_dp,
+                "reserve_production_chunk_budget",
+                wraps=duckdb_dp.reserve_production_chunk_budget,
+                side_effect=[DEFAULT, RuntimeError("Simulated crash")],
+            ),
+            pytest.raises(RuntimeError, match="Simulated crash"),
+        ):
             run_production_batch(
                 svc.dp_conn,
                 transformation_id=contract.transformation_id,
                 classify_fn=_infer,
                 chunk_size=2,
-                crash_after_chunks=1,
             )
 
         ready_after_crash = [

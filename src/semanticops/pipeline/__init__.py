@@ -282,8 +282,6 @@ def run_production_batch(
     classify_fn: Callable[[dict[str, Any], ResolvedRelease], InferenceResult],
     chunk_size: int = 5,
     spend_date: str | None = None,
-    on_after_chunk: Callable[[int], None] | None = None,
-    crash_after_chunks: int | None = None,
 ) -> ProductionBatchResult:
     """Library-owned chunked production convergence with atomic worst-case cap enforcement."""
     release = resolve_published_release(dp_conn, transformation_id)
@@ -331,12 +329,6 @@ def run_production_batch(
             uncertain_spend_usd=uncertain,
         )
 
-    def after_chunk(completed: int) -> None:
-        if on_after_chunk is not None:
-            on_after_chunk(completed)
-        if crash_after_chunks is not None and completed >= crash_after_chunks:
-            raise RuntimeError(f"Simulated crash after production chunk {completed}")
-
     status = "FAILED"
     try:
         result = run_chunks(
@@ -349,7 +341,6 @@ def run_production_batch(
             reserve=reserve_chunk,
             settle=settle_chunk,
             allow_single=True,
-            after_chunk=after_chunk,
         )
         status = "SUCCEEDED"
         return result
@@ -368,8 +359,7 @@ def run_chunks(
     reserve: Callable[[float], bool],
     settle: Callable[[int, float, float, float], None],
     allow_single: bool = False,
-    before_write: Callable[[int], None] | None = None,
-    after_chunk: Callable[[int], None] | None = None,
+    check_ownership: Callable[[], None] | None = None,
 ) -> ProductionBatchResult:
     """Reserve before inference and settle even when inference or persistence fails."""
     if chunk_size < 1:
@@ -382,15 +372,14 @@ def run_chunks(
             chunk = pending[start : start + chunk_size]
             costs = [release.reserve_micros(item.payload) for item in chunk]
             amount = micros_to_usd(sum(costs))
-            if not reserve(amount):
-                if not allow_single or len(chunk) == 1:
-                    stopped = True
-                    break
+            accepted = reserve(amount)
+            if not accepted and allow_single and len(chunk) > 1:
                 chunk, costs = chunk[:1], costs[:1]
                 amount = micros_to_usd(costs[0])
-                if not reserve(amount):
-                    stopped = True
-                    break
+                accepted = reserve(amount)
+            if not accepted:
+                stopped = True
+                break
 
             outcomes = []
             confirmed = uncertain = 0
@@ -401,8 +390,8 @@ def run_chunks(
                     uncertain = 0
                     confirmed += usd_to_micros_ceil(result.cost_usd)
                     outcomes.append(item.outcome(result))
-                if before_write is not None:
-                    before_write(index)
+                if check_ownership is not None:
+                    check_ownership()
                 summary = write_results(dp_conn, outcomes, release, execution_attempt_id=run_id)
                 settle(index, amount, micros_to_usd(confirmed), 0.0)
             except (CostBoundViolationError, StaleOwnershipError):
@@ -419,8 +408,6 @@ def run_chunks(
             failures += summary.failures_recorded
             start += len(chunk)
             index += 1
-            if after_chunk is not None:
-                after_chunk(index)
         if stopped:
             break
 

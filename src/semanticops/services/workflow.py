@@ -989,34 +989,18 @@ class SemanticOpsService:
         manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
         contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest.transformation_id)
         _require_role(actor, contract.approval_policy.required_roles, "reject_manifest")
-        return self._close_submission(actor, manifest, ManifestState.REJECTED, reason)
-
-    def withdraw_manifest(
-        self, actor: ActorContext, *, release_id: str, reason: str
-    ) -> TransformationManifest:
-        _require_role(actor, {Role.STAKEHOLDER, Role.OPERATOR}, "withdraw_manifest")
-        manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
-        return self._close_submission(actor, manifest, ManifestState.WITHDRAWN, reason)
-
-    def _close_submission(
-        self,
-        actor: ActorContext,
-        manifest: TransformationManifest,
-        state: Literal[ManifestState.REJECTED, ManifestState.WITHDRAWN],
-        reason: str,
-    ) -> TransformationManifest:
         with sqlite_cp.transaction(self.cp_conn, immediate=True):
             sqlite_cp.update_manifest_state(
-                self.cp_conn, manifest.release_id, ManifestState.SUBMITTED, state
+                self.cp_conn, release_id, ManifestState.SUBMITTED, ManifestState.REJECTED
             )
             self._audit(
                 transformation_id=manifest.transformation_id,
-                event_type=f"MANIFEST_{state.value}",
+                event_type="MANIFEST_REJECTED",
                 actor=actor,
-                object_id=manifest.release_id,
+                object_id=release_id,
                 details={"reason": reason},
             )
-        return sqlite_cp.get_manifest(self.cp_conn, manifest.release_id)
+        return sqlite_cp.get_manifest(self.cp_conn, release_id)
 
     def authorise_budget_extension(
         self,

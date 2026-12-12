@@ -41,4 +41,4 @@ repos:
         name: SQLFluff (Databricks)
         entry: uv run sqlfluff lint --dialect databricks
         language: system
-        files: ^src/semanticops/sql/databricks/.*\.sql$
+        files: ^(src/semanticops/sql/databricks/.*|scripts/phase2_verify/hash_vectors)\.sql$

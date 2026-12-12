@@ -216,7 +216,8 @@ def test_worker_crash_after_claiming_recovers_after_lease_expiry(tmp_path: Path)
 
         # Once lease expires, Worker 2 reclaims cleanly at claim_generation=2 and publishes.
         recovered = w2.process_once(now=t0 + timedelta(seconds=60))
-        assert recovered.claimed is True
+        assert recovered.claimed and not recovered.stale_ownership_lost
+        assert recovered.attempt_state == AttemptState.SUCCEEDED
         assert recovered.claim_generation == 2
         assert recovered.published_generation == 1
         assert sqlite_cp.get_execution_intent(svc.cp_conn, intent_id).status == "COMPLETED"

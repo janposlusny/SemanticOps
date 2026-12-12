@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 
 import pytest
 
+from examples.onboarding import after_pipeline, before_pipeline
 from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
@@ -100,6 +100,7 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         val_run = svc.run_draft_evaluation(alice, draft_id=d2.draft_id, dataset_kind="validation")
         assert sqlite_cp.list_drafts(svc.cp_conn, contract.transformation_id) == [d2, d1]
         assert sqlite_cp.list_evaluation_runs(svc.cp_conn, d2.draft_id) == [val_run, exp_run]
+        assert exp_run.executed_by == d2.created_by == alice.user_id
         assert exp_run.metrics.accuracy == 1.0
         assert val_run.metrics.accuracy == 1.0
         assert exp_run.mlflow_run_id is not None
@@ -109,6 +110,7 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         m2, ev2, p2 = svc.submit_manifest_and_plan(
             alice, draft_id=d2.draft_id, authorised_budget_usd=5.0
         )
+        assert m2.prompt_version != m1.prompt_version
         assert isinstance(ev2, StakeholderAcceptanceView)
         assert not hasattr(ev2, "metrics")
         assert ev2.gate_passed is True
@@ -120,11 +122,13 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         assert not hasattr(sh_view, "metrics")
         rev_view = svc.get_acceptance_evidence_summary(bob, m2.release_id)
         assert isinstance(rev_view, AcceptanceEvidence)
+        assert rev_view.metrics.valid_outputs == rev_view.metrics.total_examples
         assert rev_view.metrics.accuracy == 1.0
         with pytest.raises(AuthorizationError):
             svc.get_acceptance_failure_details(alice, ev2.evidence_id)
         # Governance can inspect acceptance failure details.
-        _ = svc.get_acceptance_failure_details(dana, ev2.evidence_id)
+        failures = svc.get_acceptance_failure_details(dana, ev1.evidence_id)
+        assert failures and all(f.predicted_sentiment != f.expected_sentiment for f in failures)
 
         # Step 5: Self-approval refused, then approved by Bob.
         with pytest.raises(AuthorizationError):
@@ -236,17 +240,14 @@ def test_onboarding_after_pipeline_converges_new_record(tmp_path: Path) -> None:
     finally:
         svc.close()
 
-    # Run onboarding after_pipeline.py (data-plane only, no control-plane connection).
-    spec = importlib.util.spec_from_file_location(
-        "after_pipeline", root / "examples" / "onboarding" / "after_pipeline.py"
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    inserted = mod.run_pipeline(dp_path)
+    before_pipeline.run_pipeline(dp_path)
+    old = {
+        r["conversation_id"]: r["sentiment"] for r in before_pipeline.read_legacy_outputs(dp_path)
+    }
+    inserted = after_pipeline.run_pipeline(dp_path)
     assert inserted == 2
-    rows = {r["input_record_id"]: r for r in mod.read_published_outputs(dp_path)}
+    rows = {r["input_record_id"]: r for r in after_pipeline.read_published_outputs(dp_path)}
+    assert old["conv_001"] == "negative" and rows["conv_001"]["sentiment"] == "neutral"
     assert rows["conv_021"]["result_status"] == "READY"
     assert rows["conv_021"]["sentiment"] == "positive"
     assert rows["conv_022"]["result_status"] == "READY"

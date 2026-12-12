@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+import duckdb
+
 import semanticops.domain.evaluation as evaluation_domain
 from semanticops.domain.evaluation import (
     EvalPrediction,
@@ -81,10 +83,12 @@ class SimulatedCrashError(RuntimeError):
 class FaultInjector:
     """Explicit fault-injection hooks for Milestone B cross-store failure testing."""
 
+    crash_after_claim: bool = False
     crash_after_chunks: int | None = None
     fail_before_publication_write: bool = False
     crash_after_publication_write: bool = False
     on_after_chunk: Callable[[int], None] | None = None
+    on_before_write_results: Callable[[int], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,18 +180,26 @@ class SemanticOpsService:
         datasets_dir: Path,
         mlflow_dir: Path | None = None,
         acceptance_lease_seconds: float = 300.0,
+        dp_conn: duckdb.DuckDBPyConnection | None = None,
+        owns_dp_conn: bool | None = None,
     ) -> None:
         self.cp_conn = sqlite_cp.connect_cp(cp_db_path)
         sqlite_cp.init_cp_schema(self.cp_conn)
-        self.dp_conn = duckdb_dp.connect_dp(dp_db_path)
-        duckdb_dp.init_dp_schema(self.dp_conn)
+        self._owns_dp_conn = (dp_conn is None) if owns_dp_conn is None else owns_dp_conn
+        if dp_conn is None:
+            self.dp_conn = duckdb_dp.connect_dp(dp_db_path)
+            duckdb_dp.init_dp_schema(self.dp_conn)
+        else:
+            self.dp_conn = dp_conn
+            self.dp_conn.execute("SET TimeZone = 'UTC'")
         self.datasets_dir = datasets_dir
         self.mlflow_dir = mlflow_dir
         self.acceptance_lease_seconds = acceptance_lease_seconds
 
     def close(self) -> None:
         self.cp_conn.close()
-        self.dp_conn.close()
+        if getattr(self, "_owns_dp_conn", True):
+            self.dp_conn.close()
 
     def _audit(
         self,
@@ -1313,10 +1325,25 @@ class SemanticOpsService:
         chunk_size: int = 5,
         faults: FaultInjector | None = None,
         classify_fn: Callable[[str, str, str, InferenceConfig], InferenceResult] | None = None,
+        worker_id: str | None = None,
+        claim_generation: int | None = None,
+        lease_seconds: float = 60.0,
     ) -> ExecutionAttempt:
         """Execute chunked materialisation from durable intent using frozen manifest fields."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
+        fenced = worker_id is not None and claim_generation is not None
+        if fenced:
+            assert worker_id is not None and claim_generation is not None
+            sqlite_cp.assert_execution_intent_ownership(
+                self.cp_conn,
+                intent.intent_id,
+                worker_id=worker_id,
+                claim_generation=claim_generation,
+            )
+            if faults is not None and faults.crash_after_claim:
+                raise SystemExit(f"Simulated hard crash right after claiming {intent.intent_id}")
+
         resolved, plan = resolve_plan_release(self.cp_conn, intent.execution_plan_id)
         manifest = sqlite_cp.get_manifest(self.cp_conn, resolved.release_id)
         infer = classify_fn or (
@@ -1331,7 +1358,8 @@ class SemanticOpsService:
                 f"(state={manifest.state.value})"
             )
 
-        sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
+        if not fenced:
+            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
         source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
         snapshot_ref = f"source_version:{source_ver}"
         snapshot_rows = duckdb_dp.load_snapshot_source_rows(
@@ -1365,19 +1393,40 @@ class SemanticOpsService:
             release_id=resolved.release_id,
             source_snapshot_ref=snapshot_ref,
             estimated_cost_usd=estimated_cost,
+            worker_id=worker_id,
+            claim_generation=claim_generation if claim_generation is not None else 0,
             started_at=utc_now(),
         )
         # Initialize RUNNING attempt with 0 reserved; each chunk reserves atomically.
         ok_init, _ = sqlite_cp.create_attempt_and_reserve_budget(
-            self.cp_conn, attempt, reserve_usd=0.0
+            self.cp_conn,
+            attempt,
+            reserve_usd=0.0,
+            expected_worker_id=worker_id,
+            expected_claim_generation=claim_generation,
         )
         if not ok_init:
-            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "FAILED")
+            sqlite_cp.update_execution_intent_status(
+                self.cp_conn,
+                intent.intent_id,
+                "FAILED",
+                expected_worker_id=worker_id,
+                expected_claim_generation=claim_generation,
+            )
             return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
 
         def _process_pending_chunks(items: list[Any], *, start_chunk_idx: int) -> tuple[bool, int]:
             chunk_idx = start_chunk_idx
             for i in range(0, len(items), chunk_size):
+                if fenced:
+                    assert worker_id is not None and claim_generation is not None
+                    sqlite_cp.renew_execution_intent_lease(
+                        self.cp_conn,
+                        intent.intent_id,
+                        worker_id=worker_id,
+                        claim_generation=claim_generation,
+                        lease_seconds=lease_seconds,
+                    )
                 chunk = items[i : i + chunk_size]
                 item_reserves_micros = [
                     usd_to_micros_ceil(
@@ -1399,6 +1448,8 @@ class SemanticOpsService:
                     attempt_id=attempt.attempt_id,
                     execution_plan_id=plan.plan_id,
                     chunk_reserve_usd=chunk_reserve,
+                    expected_worker_id=worker_id,
+                    expected_claim_generation=claim_generation,
                 )
                 if not reserved_ok:
                     sqlite_cp.finalize_execution_attempt(
@@ -1408,9 +1459,15 @@ class SemanticOpsService:
                         error_message=(
                             f"Chunk budget ${chunk_reserve:.6f} exceeds remaining ${remaining:.6f}"
                         ),
+                        expected_worker_id=worker_id,
+                        expected_claim_generation=claim_generation,
                     )
                     sqlite_cp.update_execution_intent_status(
-                        self.cp_conn, intent.intent_id, "FAILED"
+                        self.cp_conn,
+                        intent.intent_id,
+                        "FAILED",
+                        expected_worker_id=worker_id,
+                        expected_claim_generation=claim_generation,
                     )
                     return False, chunk_idx
 
@@ -1440,6 +1497,16 @@ class SemanticOpsService:
                                 tokens=res.prompt_tokens + res.completion_tokens,
                             )
                         )
+                    if faults is not None and faults.on_before_write_results is not None:
+                        faults.on_before_write_results(chunk_idx)
+                    if fenced:
+                        assert worker_id is not None and claim_generation is not None
+                        sqlite_cp.assert_execution_intent_ownership(
+                            self.cp_conn,
+                            intent.intent_id,
+                            worker_id=worker_id,
+                            claim_generation=claim_generation,
+                        )
                     write_results(
                         self.dp_conn,
                         outcomes,
@@ -1453,8 +1520,12 @@ class SemanticOpsService:
                         actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
                         uncertain_spend_usd=0.0,
                         settlement_key=settlement_key,
+                        expected_worker_id=worker_id,
+                        expected_claim_generation=claim_generation,
                     )
                     chunk_settled = True
+                except StaleOwnershipError:
+                    raise
                 except CostBoundViolationError:
                     raise
                 except Exception:
@@ -1470,8 +1541,10 @@ class SemanticOpsService:
                                 actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
                                 uncertain_spend_usd=micros_to_usd(uncertain_micros),
                                 settlement_key=settlement_key,
+                                expected_worker_id=worker_id,
+                                expected_claim_generation=claim_generation,
                             )
-                        except CostBoundViolationError:
+                        except (CostBoundViolationError, StaleOwnershipError):
                             pass
                     raise
 
@@ -1538,8 +1611,22 @@ class SemanticOpsService:
                 self.cp_conn,
                 attempt.attempt_id,
                 state=AttemptState.SUCCEEDED,
+                expected_worker_id=worker_id,
+                expected_claim_generation=claim_generation,
             )
-            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "COMPLETED")
+            if fenced:
+                assert worker_id is not None and claim_generation is not None
+                sqlite_cp.renew_execution_intent_lease(
+                    self.cp_conn,
+                    intent.intent_id,
+                    worker_id=worker_id,
+                    claim_generation=claim_generation,
+                    lease_seconds=lease_seconds,
+                )
+            else:
+                sqlite_cp.update_execution_intent_status(
+                    self.cp_conn, intent.intent_id, "COMPLETED"
+                )
             self._audit(
                 transformation_id=resolved.transformation_id,
                 event_type="MATERIALISATION_SUCCEEDED",
@@ -1552,14 +1639,27 @@ class SemanticOpsService:
                     "total_live": total_live,
                 },
             )
+        except StaleOwnershipError:
+            raise
         except Exception as exc:
-            sqlite_cp.finalize_execution_attempt(
-                self.cp_conn,
-                attempt.attempt_id,
-                state=AttemptState.FAILED,
-                error_message=str(exc),
-            )
-            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "FAILED")
+            try:
+                sqlite_cp.finalize_execution_attempt(
+                    self.cp_conn,
+                    attempt.attempt_id,
+                    state=AttemptState.FAILED,
+                    error_message=str(exc),
+                    expected_worker_id=worker_id,
+                    expected_claim_generation=claim_generation,
+                )
+                sqlite_cp.update_execution_intent_status(
+                    self.cp_conn,
+                    intent.intent_id,
+                    "FAILED",
+                    expected_worker_id=worker_id,
+                    expected_claim_generation=claim_generation,
+                )
+            except StaleOwnershipError:
+                pass
             raise
 
         return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
@@ -1570,10 +1670,21 @@ class SemanticOpsService:
         *,
         attempt_id: str,
         faults: FaultInjector | None = None,
+        worker_id: str | None = None,
+        claim_generation: int | None = None,
     ) -> PublicationRecord:
         """Create durable publication_intent, commit conditionally to DP, and regenerate view."""
         _require_role(actor, {Role.OPERATOR, Role.REVIEWER, Role.EXECUTION}, "publish_attempt")
         attempt = sqlite_cp.get_execution_attempt(self.cp_conn, attempt_id)
+        fenced = worker_id is not None and claim_generation is not None
+        if fenced:
+            assert worker_id is not None and claim_generation is not None
+            sqlite_cp.assert_execution_intent_ownership(
+                self.cp_conn,
+                attempt.execution_intent_id,
+                worker_id=worker_id,
+                claim_generation=claim_generation,
+            )
         if attempt.state != AttemptState.SUCCEEDED:
             raise StateTransitionError(
                 f"Cannot publish attempt {attempt_id} in state {attempt.state.value}"
@@ -1595,6 +1706,15 @@ class SemanticOpsService:
             raise StateTransitionError(
                 f"Publication blocked: expected generation {auth.expected_generation}, "
                 f"but data plane is at {current_gen}"
+            )
+
+        if fenced:
+            assert worker_id is not None and claim_generation is not None
+            sqlite_cp.assert_execution_intent_ownership(
+                self.cp_conn,
+                attempt.execution_intent_id,
+                worker_id=worker_id,
+                claim_generation=claim_generation,
             )
 
         publication_id = f"pub_{uuid.uuid4().hex[:12]}"
@@ -1631,6 +1751,14 @@ class SemanticOpsService:
         try:
             if faults is not None and faults.fail_before_publication_write:
                 raise SimulatedCrashError("Simulated transient failure before publication write")
+            if fenced:
+                assert worker_id is not None and claim_generation is not None
+                sqlite_cp.assert_execution_intent_ownership(
+                    self.cp_conn,
+                    attempt.execution_intent_id,
+                    worker_id=worker_id,
+                    claim_generation=claim_generation,
+                )
             committed = duckdb_dp.commit_publication(self.dp_conn, pub_record)
             # Regenerate view from the newly published frozen manifest.
             duckdb_dp.ensure_current_results_view(self.dp_conn, manifest)
@@ -1638,6 +1766,9 @@ class SemanticOpsService:
                 raise SimulatedCrashError(
                     f"Simulated crash after DP commit before CP confirmation ({publication_id})"
                 )
+        except StaleOwnershipError:
+            sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, "FAILED")
+            raise
         except SimulatedCrashError:
             raise
         except Exception:

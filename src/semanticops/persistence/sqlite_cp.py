@@ -1302,12 +1302,182 @@ def list_execution_intents(
     return [_row_to_execution_intent(r) for r in rows]
 
 
-def update_execution_intent_status(conn: sqlite3.Connection, intent_id: str, status: str) -> None:
-    with transaction(conn):
-        conn.execute(
-            "UPDATE execution_intents SET status = ? WHERE intent_id = ?",
-            (status, intent_id),
+def _assert_intent_ownership_in_tx(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    expected_worker_id: str | None,
+    expected_claim_generation: int | None,
+) -> None:
+    if expected_worker_id is None and expected_claim_generation is None:
+        return
+    clauses = ["intent_id = ?", "status = 'DISPATCHED'"]
+    params: list[Any] = [intent_id]
+    if expected_worker_id is not None:
+        clauses.append("claimed_by = ?")
+        params.append(expected_worker_id)
+    if expected_claim_generation is not None:
+        clauses.append("claim_generation = ?")
+        params.append(expected_claim_generation)
+    row = conn.execute(
+        f"SELECT 1 FROM execution_intents WHERE {' AND '.join(clauses)}",
+        tuple(params),
+    ).fetchone()
+    if row is None:
+        raise StaleOwnershipError(
+            f"Worker lost ownership of execution intent {intent_id} "
+            f"(worker_id={expected_worker_id}, claim_generation={expected_claim_generation})"
         )
+
+
+def assert_execution_intent_ownership(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    *,
+    worker_id: str,
+    claim_generation: int,
+) -> None:
+    """Verify caller holds active DISPATCHED ownership at claim_generation."""
+    _assert_intent_ownership_in_tx(conn, intent_id, worker_id, claim_generation)
+
+
+def claim_next_execution_intent(
+    conn: sqlite3.Connection,
+    *,
+    worker_id: str,
+    lease_seconds: float = 60.0,
+    transformation_id: str | None = None,
+    intent_id: str | None = None,
+    now: datetime | None = None,
+) -> ExecutionIntent | None:
+    """Atomically claim oldest PENDING or lease-expired DISPATCHED execution intent."""
+    now_dt = now or utc_now()
+    now_iso = now_dt.isoformat()
+    exp_iso = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+    clauses = [
+        "(status = 'PENDING' OR (status = 'DISPATCHED' AND lease_expires_at IS NOT NULL "
+        "AND lease_expires_at <= ?))"
+    ]
+    params: list[Any] = [now_iso]
+    if transformation_id is not None:
+        clauses.append("transformation_id = ?")
+        params.append(transformation_id)
+    if intent_id is not None:
+        clauses.append("intent_id = ?")
+        params.append(intent_id)
+    where_sql = " AND ".join(clauses)
+
+    with transaction(conn, immediate=True):
+        row = conn.execute(
+            f"""
+            SELECT intent_id, status, claim_generation
+            FROM execution_intents
+            WHERE {where_sql}
+            ORDER BY created_at ASC LIMIT 1
+            """,
+            tuple(params),
+        ).fetchone()
+        if row is None:
+            return None
+        cand_id, cand_status, cand_gen = str(row[0]), str(row[1]), int(row[2])
+
+        if cand_status == "DISPATCHED":
+            # Reclaim abandoned RUNNING/PENDING attempt(s): settle remaining reserve as uncertain.
+            conn.execute(
+                """
+                UPDATE execution_attempts
+                SET state = 'FAILED',
+                    uncertain_spend_micros = uncertain_spend_micros + reserved_budget_micros,
+                    reserved_budget_micros = 0,
+                    error_message = COALESCE(
+                        error_message, 'Execution lease expired (worker crash or stall)'
+                    ),
+                    finished_at = ?
+                WHERE execution_intent_id = ? AND state IN ('PENDING', 'RUNNING')
+                """,
+                (now_iso, cand_id),
+            )
+
+        cur = conn.execute(
+            """
+            UPDATE execution_intents
+            SET status = 'DISPATCHED',
+                claimed_by = ?,
+                lease_expires_at = ?,
+                claim_generation = claim_generation + 1
+            WHERE intent_id = ?
+              AND claim_generation = ?
+              AND (
+                  status = 'PENDING'
+                  OR (
+                      status = 'DISPATCHED' AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at <= ?
+                  )
+              )
+            """,
+            (worker_id, exp_iso, cand_id, cand_gen, now_iso),
+        )
+        if cur.rowcount != 1:
+            return None
+        return get_execution_intent(conn, cand_id)
+
+
+def renew_execution_intent_lease(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    *,
+    worker_id: str,
+    claim_generation: int,
+    lease_seconds: float = 60.0,
+    now: datetime | None = None,
+) -> None:
+    """Extend active worker lease iff caller holds current claim_generation."""
+    exp_iso = ((now or utc_now()) + timedelta(seconds=lease_seconds)).isoformat()
+    with transaction(conn, immediate=True):
+        cur = conn.execute(
+            """
+            UPDATE execution_intents
+            SET lease_expires_at = ?
+            WHERE intent_id = ?
+              AND status = 'DISPATCHED'
+              AND claimed_by = ?
+              AND claim_generation = ?
+            """,
+            (exp_iso, intent_id, worker_id, claim_generation),
+        )
+        if cur.rowcount != 1:
+            raise StaleOwnershipError(
+                f"Cannot renew lease for {intent_id}: lost ownership "
+                f"(worker_id={worker_id}, claim_generation={claim_generation})"
+            )
+
+
+def update_execution_intent_status(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    status: str,
+    *,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
+) -> None:
+    clauses = ["intent_id = ?"]
+    params: list[Any] = [status, intent_id]
+    if expected_worker_id is not None:
+        clauses.append("claimed_by = ?")
+        params.append(expected_worker_id)
+    if expected_claim_generation is not None:
+        clauses.append("claim_generation = ?")
+        params.append(expected_claim_generation)
+    with transaction(conn):
+        cur = conn.execute(
+            f"UPDATE execution_intents SET status = ? WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        )
+        if cur.rowcount != 1 and (
+            expected_worker_id is not None or expected_claim_generation is not None
+        ):
+            raise StaleOwnershipError(
+                f"Cannot update execution intent {intent_id} -> {status}: stale ownership"
+            )
 
 
 def _plan_budget_micros(conn: sqlite3.Connection, execution_plan_id: str) -> tuple[int, int, int]:
@@ -1378,10 +1548,16 @@ def create_attempt_and_reserve_budget(
     conn: sqlite3.Connection,
     attempt: ExecutionAttempt,
     reserve_usd: float,
+    *,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
 ) -> tuple[bool, float]:
     """Atomically verify remaining cumulative plan budget and reserve for attempt."""
     reserve_micros = usd_to_micros_ceil(reserve_usd)
     with transaction(conn, immediate=True):
+        _assert_intent_ownership_in_tx(
+            conn, attempt.execution_intent_id, expected_worker_id, expected_claim_generation
+        )
         if has_unresolved_plan_cost_bound_violation(conn, attempt.execution_plan_id):
             raise CostBoundViolationError(
                 f"ExecutionPlan {attempt.execution_plan_id} has an unresolved cost-bound "
@@ -1389,10 +1565,17 @@ def create_attempt_and_reserve_budget(
             )
         _, _, remaining_micros = _plan_budget_micros(conn, attempt.execution_plan_id)
 
+        fenced_updates: dict[str, Any] = {}
+        if expected_worker_id is not None:
+            fenced_updates["worker_id"] = expected_worker_id
+        if expected_claim_generation is not None:
+            fenced_updates["claim_generation"] = expected_claim_generation
+
         if reserve_micros > remaining_micros:
             rem_usd = micros_to_usd(remaining_micros)
             exhausted = attempt.model_copy(
                 update={
+                    **fenced_updates,
                     "state": AttemptState.BUDGET_EXHAUSTED,
                     "reserved_budget_usd": 0.0,
                     "error_message": (
@@ -1408,6 +1591,7 @@ def create_attempt_and_reserve_budget(
         reserved_usd_exact = micros_to_usd(reserve_micros)
         running = attempt.model_copy(
             update={
+                **fenced_updates,
                 "state": AttemptState.RUNNING,
                 "reserved_budget_usd": reserved_usd_exact,
                 "started_at": attempt.started_at or utc_now(),
@@ -1461,12 +1645,16 @@ def finalize_execution_attempt(
     state: AttemptState,
     recorded_spend_usd: float | None = None,
     error_message: str | None = None,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
 ) -> None:
     """Finalize attempt state; convert unsettled reservations to uncertain spend on failure."""
+    fenced = expected_worker_id is not None or expected_claim_generation is not None
     with transaction(conn, immediate=True):
         row = conn.execute(
             """
-            SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
+            SELECT execution_intent_id, state,
+                   reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
             FROM execution_attempts
             WHERE attempt_id = ?
             """,
@@ -1474,9 +1662,19 @@ def finalize_execution_attempt(
         ).fetchone()
         if row is None:
             raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
-        curr_res = int(row[0])
-        curr_conf = int(row[1])
-        curr_unc = int(row[2])
+        intent_id = str(row[0])
+        curr_state = str(row[1])
+        if fenced:
+            _assert_intent_ownership_in_tx(
+                conn, intent_id, expected_worker_id, expected_claim_generation
+            )
+            if curr_state != AttemptState.RUNNING.value:
+                raise StaleOwnershipError(
+                    f"Cannot finalize attempt {attempt_id}: state is already {curr_state}"
+                )
+        curr_res = int(row[2])
+        curr_conf = int(row[3])
+        curr_unc = int(row[4])
 
         is_failure = state in (AttemptState.FAILED, AttemptState.CANCELLED)
         if recorded_spend_usd is not None:
@@ -1489,8 +1687,9 @@ def finalize_execution_attempt(
             new_conf = curr_conf
         new_unc = curr_unc + unsettled
 
-        conn.execute(
-            """
+        where_extra = " AND state = 'RUNNING'" if fenced else ""
+        cur = conn.execute(
+            f"""
             UPDATE execution_attempts
             SET state = ?,
                 reserved_budget_micros = 0,
@@ -1498,7 +1697,7 @@ def finalize_execution_attempt(
                 uncertain_spend_micros = ?,
                 error_message = ?,
                 finished_at = ?
-            WHERE attempt_id = ?
+            WHERE attempt_id = ?{where_extra}
             """,
             (
                 state.value,
@@ -1509,6 +1708,8 @@ def finalize_execution_attempt(
                 attempt_id,
             ),
         )
+        if fenced and cur.rowcount != 1:
+            raise StaleOwnershipError(f"Failed fenced finalization for {attempt_id}")
 
 
 def reserve_additional_chunk_budget(
@@ -1517,10 +1718,30 @@ def reserve_additional_chunk_budget(
     attempt_id: str,
     execution_plan_id: str,
     chunk_reserve_usd: float,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
 ) -> tuple[bool, float]:
     """Atomically reserve budget for the next chunk against cumulative plan budget."""
     chunk_micros = usd_to_micros_ceil(chunk_reserve_usd)
+    fenced = expected_worker_id is not None or expected_claim_generation is not None
     with transaction(conn, immediate=True):
+        row = conn.execute(
+            """
+            SELECT execution_intent_id, state, reserved_budget_micros
+            FROM execution_attempts WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+        if fenced:
+            _assert_intent_ownership_in_tx(
+                conn, str(row[0]), expected_worker_id, expected_claim_generation
+            )
+            if str(row[1]) != AttemptState.RUNNING.value:
+                raise StaleOwnershipError(
+                    f"Cannot reserve chunk budget: attempt {attempt_id} is {row[1]}"
+                )
         if has_unresolved_plan_cost_bound_violation(conn, execution_plan_id):
             raise CostBoundViolationError(
                 f"ExecutionPlan {execution_plan_id} has an unresolved cost-bound "
@@ -1530,13 +1751,7 @@ def reserve_additional_chunk_budget(
         if chunk_micros > remaining_micros:
             return False, micros_to_usd(remaining_micros)
 
-        row = conn.execute(
-            "SELECT reserved_budget_micros FROM execution_attempts WHERE attempt_id = ?",
-            (attempt_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
-        new_res = int(row[0]) + chunk_micros
+        new_res = int(row[2]) + chunk_micros
         conn.execute(
             """
             UPDATE execution_attempts
@@ -1556,6 +1771,8 @@ def settle_chunk_budget(
     actual_chunk_spend_usd: float,
     uncertain_spend_usd: float = 0.0,
     settlement_key: str | None = None,
+    expected_worker_id: str | None = None,
+    expected_claim_generation: int | None = None,
 ) -> None:
     """Release chunk reservation and add confirmed/uncertain spend idempotently.
 
@@ -1568,8 +1785,29 @@ def settle_chunk_budget(
     overrun = (conf_micros + unc_micros) > rel_micros
     prior_overrun = False
     now_iso = utc_now().isoformat()
+    fenced = expected_worker_id is not None or expected_claim_generation is not None
 
     with transaction(conn, immediate=True):
+        row = conn.execute(
+            """
+            SELECT execution_intent_id, state,
+                   reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
+            FROM execution_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+        if fenced:
+            _assert_intent_ownership_in_tx(
+                conn, str(row[0]), expected_worker_id, expected_claim_generation
+            )
+            if str(row[1]) != AttemptState.RUNNING.value:
+                raise StaleOwnershipError(
+                    f"Cannot settle chunk budget: attempt {attempt_id} is {row[1]}"
+                )
+
         if settlement_key is not None:
             existing = conn.execute(
                 """
@@ -1590,19 +1828,9 @@ def settle_chunk_budget(
                     )
                 return
 
-        row = conn.execute(
-            """
-            SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
-            FROM execution_attempts
-            WHERE attempt_id = ?
-            """,
-            (attempt_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
-        new_res = max(0, int(row[0]) - rel_micros)
-        new_conf = int(row[1]) + conf_micros
-        new_unc = int(row[2]) + unc_micros
+        new_res = max(0, int(row[2]) - rel_micros)
+        new_conf = int(row[3]) + conf_micros
+        new_unc = int(row[4]) + unc_micros
 
         if settlement_key is not None:
             conn.execute(
@@ -1856,6 +2084,10 @@ def get_publication_intent(conn: sqlite3.Connection, publication_id: str) -> Pub
     ).fetchone()
     if row is None:
         raise KeyError(f"PublicationIntent not found: {publication_id}")
+    return _row_to_publication_intent(row)
+
+
+def _row_to_publication_intent(row: tuple[Any, ...]) -> PublicationIntent:
     return PublicationIntent(
         publication_id=row[0],
         transformation_id=row[1],
@@ -1870,6 +2102,36 @@ def get_publication_intent(conn: sqlite3.Connection, publication_id: str) -> Pub
         created_at=datetime.fromisoformat(row[10]),
         reconciled_at=datetime.fromisoformat(row[11]) if row[11] else None,
     )
+
+
+def list_pending_publication_intents(
+    conn: sqlite3.Connection, transformation_id: str | None = None
+) -> list[PublicationIntent]:
+    """List PENDING publication intents for reconciliation after worker crash."""
+    if transformation_id is not None:
+        rows = conn.execute(
+            """
+            SELECT publication_id, transformation_id, release_id, authorisation_id,
+                   authorisation_kind, execution_plan_id, execution_attempt_id,
+                   expected_generation, status, created_by, created_at, reconciled_at
+            FROM publication_intents
+            WHERE status = 'PENDING' AND transformation_id = ?
+            ORDER BY created_at ASC
+            """,
+            (transformation_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT publication_id, transformation_id, release_id, authorisation_id,
+                   authorisation_kind, execution_plan_id, execution_attempt_id,
+                   expected_generation, status, created_by, created_at, reconciled_at
+            FROM publication_intents
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
+            """
+        ).fetchall()
+    return [_row_to_publication_intent(r) for r in rows]
 
 
 def get_daily_production_spend(

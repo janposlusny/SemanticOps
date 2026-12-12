@@ -254,13 +254,13 @@ def test_a_concurrent_approvals_yield_single_authorisation_and_intent(tmp_path: 
     barrier = threading.Barrier(2)
 
     def _approve(actor: ActorContext) -> str:
-        cp_local = sqlite_cp.connect_cp(cp_path)
-        dp_cursor = dp_shared.cursor()
-        service = SemanticOpsService.__new__(SemanticOpsService)
-        service.cp_conn = cp_local
-        service.dp_conn = dp_cursor
-        service.datasets_dir = ROOT / "datasets"
-        service.mlflow_dir = None
+        service = SemanticOpsService(
+            cp_db_path=cp_path,
+            dp_db_path=dp_path,
+            datasets_dir=ROOT / "datasets",
+            dp_conn=dp_shared.cursor(),
+            owns_dp_conn=True,
+        )
         try:
             barrier.wait(timeout=10)
             a, x = service.approve_manifest(
@@ -274,8 +274,7 @@ def test_a_concurrent_approvals_yield_single_authorisation_and_intent(tmp_path: 
         except StateTransitionError:
             return "REJECTED_STATE"
         finally:
-            cp_local.close()
-            dp_cursor.close()
+            service.close()
 
     cp_check = None
     try:
@@ -1040,13 +1039,13 @@ def test_s_concurrent_submissions_enforce_atomic_rate_limit(tmp_path: Path) -> N
     barrier = threading.Barrier(2)
 
     def _submit(draft_id: str) -> str:
-        cp_local = sqlite_cp.connect_cp(cp_path)
-        dp_cursor = dp_shared.cursor()
-        s = SemanticOpsService.__new__(SemanticOpsService)
-        s.cp_conn = cp_local
-        s.dp_conn = dp_cursor
-        s.datasets_dir = ROOT / "datasets"
-        s.mlflow_dir = None
+        s = SemanticOpsService(
+            cp_db_path=cp_path,
+            dp_db_path=dp_path,
+            datasets_dir=ROOT / "datasets",
+            dp_conn=dp_shared.cursor(),
+            owns_dp_conn=True,
+        )
         try:
             barrier.wait(timeout=10)
             s.submit_manifest_and_plan(ids["alice"], draft_id=draft_id, authorised_budget_usd=5.0)
@@ -1056,8 +1055,7 @@ def test_s_concurrent_submissions_enforce_atomic_rate_limit(tmp_path: Path) -> N
                 return "RATE_LIMITED"
             raise
         finally:
-            cp_local.close()
-            dp_cursor.close()
+            s.close()
 
     cp_chk = None
     try:

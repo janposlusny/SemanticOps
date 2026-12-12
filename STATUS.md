@@ -5,7 +5,7 @@ Last reviewed 2026-12-12. [Decisions](DECISIONS.md) describe the design. This pa
 ## Verified locally
 
 Run `scripts/check.sh` from the checkout. The latest local run passed 57 tests, strict mypy, the
-import and size checks, Vulture, prek and both CLI demos. Coverage was 86.76% including the Streamlit
+import and size checks, Vulture, prek and both CLI demos. Coverage was 86.8% including the Streamlit
 module. The suite does not drive the UI.
 
 - The [lifecycle machine](tests/test_lifecycle.py) runs single-threaded actions against isolated

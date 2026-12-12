@@ -407,6 +407,22 @@ def test_b_materialisation_partial_spend_is_accounted(tmp_path: Path) -> None:
             reserve_usd=remaining + 0.001,
         )
         assert narrow_res[0] is False
+
+        # A provider receipt replaces the uncertain charge exactly once, even on replay.
+        verified = att.recorded_spend_usd + 0.000001
+        for _ in range(2):
+            sqlite_cp.reconcile_attempt_uncertain_spend(
+                svc.cp_conn,
+                attempt_id=att.attempt_id,
+                settlement_key="mat_chunk_0",
+                verified_total_chunk_spend_usd=verified,
+            )
+            settled = sqlite_cp.get_execution_attempt(svc.cp_conn, att.attempt_id)
+            assert settled.uncertain_spend_usd == 0
+            assert settled.recorded_spend_usd == pytest.approx(verified)
+            assert sqlite_cp.get_plan_budget_summary(svc.cp_conn, plan.plan_id)[1] == pytest.approx(
+                verified
+            )
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
     finally:
         svc.close()

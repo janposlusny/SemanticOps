@@ -164,18 +164,14 @@ UPDATE production_runs
 SET reserved_budget_micros = ?
 WHERE run_id = ?;
 
--- name: final_balance
-SELECT reserved_budget_micros, confirmed_spend_micros, uncertain_spend_micros
-FROM production_runs WHERE run_id = ?;
-
 -- name: finish_run
 UPDATE production_runs
-SET reserved_budget_micros = 0,
-    confirmed_spend_micros = ?,
-    uncertain_spend_micros = ?,
+SET uncertain_spend_micros = uncertain_spend_micros + reserved_budget_micros,
+    reserved_budget_micros = 0,
     status = ?,
     finished_at = ?
-WHERE run_id = ?;
+WHERE run_id = ?
+RETURNING run_id;
 
 -- name: daily_production_spend_micros
 SELECT COALESCE(

@@ -391,42 +391,12 @@ def reconcile_production_uncertain_spend(
 
 
 def finish_production_run(
-    conn: duckdb.DuckDBPyConnection,
-    *,
-    run_id: str,
-    recorded_spend_usd: float | None = None,
-    status: str = "SUCCEEDED",
+    conn: duckdb.DuckDBPyConnection, *, run_id: str, status: str = "SUCCEEDED"
 ) -> None:
-    """Finalize production run; convert unsettled reservations to uncertain spend on failure."""
-    with _transaction(conn):
-        row = conn.execute(sql["final_balance"], [run_id]).fetchone()
-        if row is None:
-            raise KeyError(f"Production run not found: {run_id}")
-        curr_res = int(row[0])
-        curr_conf = int(row[1])
-        curr_unc = int(row[2])
-
-        is_failure = status != "SUCCEEDED"
-        if recorded_spend_usd is not None:
-            target_conf = usd_to_micros_ceil(recorded_spend_usd)
-            delta_conf = max(0, target_conf - curr_conf)
-            unsettled = max(0, curr_res - delta_conf) if is_failure else 0
-            new_conf = target_conf
-        else:
-            unsettled = curr_res if is_failure else 0
-            new_conf = curr_conf
-        new_unc = curr_unc + unsettled
-
-        conn.execute(
-            sql["finish_run"],
-            [
-                new_conf,
-                new_unc,
-                status,
-                utc_now().isoformat(),
-                run_id,
-            ],
-        )
+    """Keep settled charges and account for any interrupted chunk as uncertain."""
+    row = conn.execute(sql["finish_run"], [status, utc_now().isoformat(), run_id]).fetchone()
+    if row is None:
+        raise KeyError(f"Production run not found: {run_id}")
 
 
 def get_daily_production_spend_dp(

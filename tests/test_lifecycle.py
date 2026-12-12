@@ -149,6 +149,27 @@ class Lifecycle(RuleBasedStateMachine):
         )
         self.published.append(target)
 
+    @precondition(lambda self: len(self.published) >= 2 and bool(self.live))
+    @rule()
+    def crash_during_rollback(self) -> None:
+        tid = CONTRACT.transformation_id
+        self.correct(0, f"Rollback interruption {len(self.published)}")
+        with pytest.raises(SystemExit):
+            self.svc.rollback_to_release(
+                ACTORS["bob"],
+                transformation_id=tid,
+                target_release_id=self.published[-2],
+                expected_generation=len(self.published),
+                reason="interrupted rollback",
+                classify_fn=Mock(side_effect=SystemExit),
+            )
+        self.restart()
+        runs = self.svc.dp_conn.table("production_runs")
+        [(run_id,)] = runs.order("started_at DESC").project("run_id").limit(1).fetchall()
+        run = duckdb_dp.get_production_run(self.svc.dp_conn, run_id)
+        assert run["status"] == "FAILED" and run["reserved_budget_micros"] == 0
+        assert run["uncertain_spend_micros"] > 0
+
     @invariant()
     def guarantees_hold(self) -> None:
         assert_invariants(self.svc.cp_conn, self.svc.dp_conn, CONTRACT)

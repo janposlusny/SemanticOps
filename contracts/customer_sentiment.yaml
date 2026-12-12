@@ -1,0 +1,53 @@
+transformation_id: customer_sentiment
+contract_version: "1.0.0"
+source_table: customer_conversations
+source_record_id: conversation_id
+input_fields:
+  - name: language
+    type: string
+  - name: text
+    type: string
+deletion_semantics:
+  mode: hard_delete
+output_schema_version: sentiment_v1
+allowed_models:
+  - local-rule-classifier-v1
+inference_param_ranges:
+  temperature:
+    min: 0.0
+    max: 0.2
+  max_tokens:
+    min: 64
+    max: 512
+evaluation_thresholds:
+  min_accuracy: 0.70
+  min_macro_f1: 0.75
+  min_structured_validity: 0.99
+  max_slice_regression:
+    sarcasm: 0.10
+    prompt_injection: 0.05
+approval_policy:
+  required_roles:
+    - reviewer
+  forbid_self_approval: true
+rollback_policy:
+  allowed_roles:
+    - reviewer
+    - operator
+  window_days: 30
+cost_limits:
+  max_eval_cost: 5.0
+  max_reprocessing_cost: 50.0
+  max_cost_per_token_usd: 0.00001
+production_execution_policy:
+  max_cost_per_run: 5.0
+  max_daily_cost: 20.0
+max_result_retries: 3
+non_published_retention_days: 30
+snapshot_retention_days: 7
+coverage_tolerance: 0.0
+acceptance_rate_limit:
+  max_runs: 5
+  window_hours: 24
+pre_processing_version: "1.0.0"
+post_processing_version: "1.0.0"

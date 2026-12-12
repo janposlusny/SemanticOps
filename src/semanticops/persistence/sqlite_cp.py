@@ -1,0 +1,1315 @@
+"""Explicit SQLite control-plane persistence functions (ADR-0001, ADR-0003)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from semanticops.domain.models import (
+    AcceptanceEvidence,
+    AcceptanceFailureDetail,
+    AttemptState,
+    AuditEvent,
+    Authorisation,
+    AuthorisationKind,
+    Draft,
+    EvaluationMetrics,
+    EvaluationRun,
+    ExecutionAttempt,
+    ExecutionIntent,
+    ExecutionPlan,
+    InferenceConfig,
+    ManifestState,
+    PublicationIntent,
+    TransformationContract,
+    TransformationManifest,
+    ValidationPolicyError,
+    utc_now,
+)
+
+
+def connect_cp(db_path: Path) -> sqlite3.Connection:
+    """Open SQLite connection with foreign keys enabled."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    return conn
+
+
+def init_cp_schema(conn: sqlite3.Connection) -> None:
+    """Create all control-plane tables using portable SQL (no engine-specific locks)."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS contracts (
+            transformation_id TEXT NOT NULL,
+            contract_version TEXT NOT NULL,
+            contract_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (transformation_id, contract_version)
+        );
+
+        CREATE TABLE IF NOT EXISTS drafts (
+            draft_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            prompt_text TEXT NOT NULL,
+            inference_config_json TEXT NOT NULL,
+            notes TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS evaluation_runs (
+            eval_run_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            draft_id TEXT NOT NULL REFERENCES drafts(draft_id),
+            dataset_kind TEXT NOT NULL CHECK (dataset_kind IN ('exploration', 'validation')),
+            dataset_version TEXT NOT NULL,
+            prompt_text TEXT NOT NULL,
+            inference_config_json TEXT NOT NULL,
+            metrics_json TEXT NOT NULL,
+            mlflow_run_id TEXT,
+            executed_by TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS manifests (
+            release_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            contract_version TEXT NOT NULL,
+            prompt_version TEXT NOT NULL,
+            prompt_text TEXT NOT NULL,
+            model_endpoint TEXT NOT NULL,
+            model_revision TEXT NOT NULL,
+            inference_config_json TEXT NOT NULL,
+            pre_processing_version TEXT NOT NULL,
+            post_processing_version TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            base_release_id TEXT,
+            submitted_by TEXT NOT NULL,
+            submitted_at TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (
+                state IN ('SUBMITTED', 'APPROVED', 'REJECTED', 'SUPERSEDED', 'WITHDRAWN')
+            )
+        );
+
+        CREATE TABLE IF NOT EXISTS acceptance_evidence (
+            evidence_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            release_id TEXT NOT NULL REFERENCES manifests(release_id),
+            acceptance_dataset_version TEXT NOT NULL,
+            metrics_json TEXT NOT NULL,
+            gate_outcomes_json TEXT NOT NULL,
+            gate_passed INTEGER NOT NULL CHECK (gate_passed IN (0, 1)),
+            mlflow_run_id TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS acceptance_evidence_details (
+            evidence_id TEXT NOT NULL REFERENCES acceptance_evidence(evidence_id),
+            record_id TEXT NOT NULL,
+            slice_name TEXT NOT NULL,
+            expected_sentiment TEXT NOT NULL,
+            predicted_sentiment TEXT,
+            error_code TEXT,
+            PRIMARY KEY (evidence_id, record_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS execution_plans (
+            plan_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            release_id TEXT NOT NULL REFERENCES manifests(release_id),
+            scope TEXT NOT NULL,
+            snapshot_policy TEXT NOT NULL,
+            authorised_budget_usd REAL NOT NULL CHECK (authorised_budget_usd > 0),
+            coverage_tolerance REAL NOT NULL CHECK (coverage_tolerance >= 0.0),
+            expected_publication_generation INTEGER NOT NULL
+                CHECK (expected_publication_generation >= 0),
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS authorisations (
+            authorisation_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            actor_email TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            release_id TEXT NOT NULL,
+            acceptance_evidence_id TEXT,
+            execution_plan_id TEXT,
+            expected_generation INTEGER,
+            budget_amount_usd REAL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS execution_intents (
+            intent_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            execution_plan_id TEXT NOT NULL REFERENCES execution_plans(plan_id),
+            release_id TEXT NOT NULL,
+            authorisation_id TEXT NOT NULL REFERENCES authorisations(authorisation_id),
+            idempotency_token TEXT NOT NULL UNIQUE CHECK (length(idempotency_token) <= 64),
+            status TEXT NOT NULL CHECK (status IN ('PENDING', 'DISPATCHED', 'COMPLETED', 'FAILED')),
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS execution_attempts (
+            attempt_id TEXT PRIMARY KEY,
+            execution_plan_id TEXT NOT NULL REFERENCES execution_plans(plan_id),
+            execution_intent_id TEXT NOT NULL REFERENCES execution_intents(intent_id),
+            transformation_id TEXT NOT NULL,
+            release_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (
+                state IN (
+                    'PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'BUDGET_EXHAUSTED'
+                )
+            ),
+            source_snapshot_ref TEXT,
+            estimated_cost_usd REAL NOT NULL,
+            reserved_budget_usd REAL NOT NULL CHECK (reserved_budget_usd >= 0.0),
+            recorded_spend_usd REAL NOT NULL CHECK (recorded_spend_usd >= 0.0),
+            error_message TEXT,
+            started_at TEXT,
+            finished_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS publication_intents (
+            publication_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            release_id TEXT NOT NULL,
+            authorisation_id TEXT NOT NULL REFERENCES authorisations(authorisation_id),
+            authorisation_kind TEXT NOT NULL,
+            execution_plan_id TEXT,
+            execution_attempt_id TEXT,
+            expected_generation INTEGER NOT NULL CHECK (expected_generation >= 0),
+            status TEXT NOT NULL CHECK (
+                status IN ('PENDING', 'CONFIRMED', 'FAILED', 'SUPERSEDED_STALE')
+            ),
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            reconciled_at TEXT
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_active_pub_intent_gen
+            ON publication_intents(transformation_id, expected_generation)
+            WHERE status IN ('PENDING', 'CONFIRMED');
+
+        CREATE TABLE IF NOT EXISTS production_spend_ledger (
+            spend_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            spend_date TEXT NOT NULL,
+            amount_usd REAL NOT NULL CHECK (amount_usd >= 0.0),
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+            event_id TEXT PRIMARY KEY,
+            transformation_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            actor_user_id TEXT NOT NULL,
+            actor_email TEXT NOT NULL,
+            acting_principal TEXT NOT NULL,
+            object_id TEXT NOT NULL,
+            details_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+def save_contract(conn: sqlite3.Connection, contract: TransformationContract) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO contracts(transformation_id, contract_version, contract_json, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(transformation_id, contract_version) DO NOTHING
+            """,
+            (
+                contract.transformation_id,
+                contract.contract_version,
+                contract.model_dump_json(),
+                utc_now().isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_latest_contract(conn: sqlite3.Connection, transformation_id: str) -> TransformationContract:
+    row = conn.execute(
+        """
+        SELECT contract_json FROM contracts
+        WHERE transformation_id = ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (transformation_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Unknown transformation contract: {transformation_id}")
+    return TransformationContract.model_validate_json(row[0])
+
+
+def save_draft(conn: sqlite3.Connection, draft: Draft) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO drafts(
+                draft_id, transformation_id, prompt_text, inference_config_json,
+                notes, created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(draft_id) DO UPDATE SET
+                prompt_text = excluded.prompt_text,
+                inference_config_json = excluded.inference_config_json,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                draft.draft_id,
+                draft.transformation_id,
+                draft.prompt_text,
+                draft.inference_config.model_dump_json(),
+                draft.notes,
+                draft.created_by,
+                draft.created_at.isoformat(),
+                draft.updated_at.isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_draft(conn: sqlite3.Connection, draft_id: str) -> Draft:
+    row = conn.execute(
+        """
+        SELECT draft_id, transformation_id, prompt_text, inference_config_json,
+               notes, created_by, created_at, updated_at
+        FROM drafts WHERE draft_id = ?
+        """,
+        (draft_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Draft not found: {draft_id}")
+    return Draft(
+        draft_id=row[0],
+        transformation_id=row[1],
+        prompt_text=row[2],
+        inference_config=InferenceConfig.model_validate_json(row[3]),
+        notes=row[4],
+        created_by=row[5],
+        created_at=datetime.fromisoformat(row[6]),
+        updated_at=datetime.fromisoformat(row[7]),
+    )
+
+
+def list_drafts(conn: sqlite3.Connection, transformation_id: str) -> list[Draft]:
+    rows = conn.execute(
+        """
+        SELECT draft_id, transformation_id, prompt_text, inference_config_json,
+               notes, created_by, created_at, updated_at
+        FROM drafts WHERE transformation_id = ?
+        ORDER BY updated_at DESC
+        """,
+        (transformation_id,),
+    ).fetchall()
+    return [
+        Draft(
+            draft_id=r[0],
+            transformation_id=r[1],
+            prompt_text=r[2],
+            inference_config=InferenceConfig.model_validate_json(r[3]),
+            notes=r[4],
+            created_by=r[5],
+            created_at=datetime.fromisoformat(r[6]),
+            updated_at=datetime.fromisoformat(r[7]),
+        )
+        for r in rows
+    ]
+
+
+def save_evaluation_run(conn: sqlite3.Connection, run: EvaluationRun) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO evaluation_runs(
+                eval_run_id, transformation_id, draft_id, dataset_kind, dataset_version,
+                prompt_text, inference_config_json, metrics_json, mlflow_run_id,
+                executed_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run.eval_run_id,
+                run.transformation_id,
+                run.draft_id,
+                run.dataset_kind,
+                run.dataset_version,
+                run.prompt_text,
+                run.inference_config.model_dump_json(),
+                run.metrics.model_dump_json(),
+                run.mlflow_run_id,
+                run.executed_by,
+                run.created_at.isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def list_evaluation_runs(conn: sqlite3.Connection, draft_id: str) -> list[EvaluationRun]:
+    rows = conn.execute(
+        """
+        SELECT eval_run_id, transformation_id, draft_id, dataset_kind, dataset_version,
+               prompt_text, inference_config_json, metrics_json, mlflow_run_id,
+               executed_by, created_at
+        FROM evaluation_runs WHERE draft_id = ?
+        ORDER BY created_at DESC
+        """,
+        (draft_id,),
+    ).fetchall()
+    return [
+        EvaluationRun(
+            eval_run_id=r[0],
+            transformation_id=r[1],
+            draft_id=r[2],
+            dataset_kind=r[3],
+            dataset_version=r[4],
+            prompt_text=r[5],
+            inference_config=InferenceConfig.model_validate_json(r[6]),
+            metrics=EvaluationMetrics.model_validate_json(r[7]),
+            mlflow_run_id=r[8],
+            executed_by=r[9],
+            created_at=datetime.fromisoformat(r[10]),
+        )
+        for r in rows
+    ]
+
+
+def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO manifests(
+                release_id, transformation_id, contract_version, prompt_version,
+                prompt_text, model_endpoint, model_revision, inference_config_json,
+                pre_processing_version, post_processing_version, manifest_json,
+                base_release_id, submitted_by, submitted_at, state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                manifest.release_id,
+                manifest.transformation_id,
+                manifest.contract_version,
+                manifest.prompt_version,
+                manifest.prompt_text,
+                manifest.model_endpoint,
+                manifest.model_revision,
+                manifest.inference_config.model_dump_json(),
+                manifest.pre_processing_version,
+                manifest.post_processing_version,
+                manifest.model_dump_json(),
+                manifest.base_release_id,
+                manifest.submitted_by,
+                manifest.submitted_at.isoformat(),
+                manifest.state.value,
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_manifest(conn: sqlite3.Connection, release_id: str) -> TransformationManifest:
+    row = conn.execute(
+        "SELECT manifest_json, state FROM manifests WHERE release_id = ?",
+        (release_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Manifest not found: {release_id}")
+    manifest = TransformationManifest.model_validate_json(row[0])
+    return manifest.model_copy(update={"state": ManifestState(row[1])})
+
+
+def list_manifests(
+    conn: sqlite3.Connection, transformation_id: str
+) -> list[TransformationManifest]:
+    rows = conn.execute(
+        """
+        SELECT manifest_json, state FROM manifests
+        WHERE transformation_id = ?
+        ORDER BY submitted_at DESC
+        """,
+        (transformation_id,),
+    ).fetchall()
+    return [
+        TransformationManifest.model_validate_json(r[0]).model_copy(
+            update={"state": ManifestState(r[1])}
+        )
+        for r in rows
+    ]
+
+
+def update_manifest_state(
+    conn: sqlite3.Connection,
+    release_id: str,
+    expected_state: ManifestState,
+    new_state: ManifestState,
+) -> None:
+    conn.execute("BEGIN")
+    try:
+        cur = conn.execute(
+            "UPDATE manifests SET state = ? WHERE release_id = ? AND state = ?",
+            (new_state.value, release_id, expected_state.value),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(
+                f"Manifest {release_id} state transition {expected_state} -> {new_state} failed"
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def count_recent_acceptance_runs(
+    conn: sqlite3.Connection,
+    transformation_id: str,
+    acceptance_dataset_version: str,
+    window_hours: int,
+) -> int:
+    cutoff = (utc_now() - timedelta(hours=window_hours)).isoformat()
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM acceptance_evidence
+        WHERE transformation_id = ?
+          AND acceptance_dataset_version = ?
+          AND created_at >= ?
+        """,
+        (transformation_id, acceptance_dataset_version, cutoff),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def save_acceptance_evidence(
+    conn: sqlite3.Connection,
+    evidence: AcceptanceEvidence,
+    details: list[AcceptanceFailureDetail],
+) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO acceptance_evidence(
+                evidence_id, transformation_id, release_id, acceptance_dataset_version,
+                metrics_json, gate_outcomes_json, gate_passed, mlflow_run_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                evidence.evidence_id,
+                evidence.transformation_id,
+                evidence.release_id,
+                evidence.acceptance_dataset_version,
+                evidence.metrics.model_dump_json(),
+                json.dumps(evidence.gate_outcomes, sort_keys=True),
+                1 if evidence.gate_passed else 0,
+                evidence.mlflow_run_id,
+                evidence.created_at.isoformat(),
+            ),
+        )
+        for detail in details:
+            conn.execute(
+                """
+                INSERT INTO acceptance_evidence_details(
+                    evidence_id, record_id, slice_name, expected_sentiment,
+                    predicted_sentiment, error_code
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evidence.evidence_id,
+                    detail.record_id,
+                    detail.slice_name,
+                    detail.expected_sentiment,
+                    detail.predicted_sentiment,
+                    detail.error_code,
+                ),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_latest_acceptance_evidence(
+    conn: sqlite3.Connection, release_id: str
+) -> AcceptanceEvidence | None:
+    row = conn.execute(
+        """
+        SELECT evidence_id, transformation_id, release_id, acceptance_dataset_version,
+               metrics_json, gate_outcomes_json, gate_passed, mlflow_run_id, created_at
+        FROM acceptance_evidence
+        WHERE release_id = ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (release_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return AcceptanceEvidence(
+        evidence_id=row[0],
+        transformation_id=row[1],
+        release_id=row[2],
+        acceptance_dataset_version=row[3],
+        metrics=EvaluationMetrics.model_validate_json(row[4]),
+        gate_outcomes=json.loads(row[5]),
+        gate_passed=bool(row[6]),
+        mlflow_run_id=row[7],
+        created_at=datetime.fromisoformat(row[8]),
+    )
+
+
+def get_acceptance_details_raw(
+    conn: sqlite3.Connection, evidence_id: str
+) -> list[AcceptanceFailureDetail]:
+    rows = conn.execute(
+        """
+        SELECT record_id, slice_name, expected_sentiment, predicted_sentiment, error_code
+        FROM acceptance_evidence_details
+        WHERE evidence_id = ?
+        ORDER BY record_id ASC
+        """,
+        (evidence_id,),
+    ).fetchall()
+    return [
+        AcceptanceFailureDetail(
+            record_id=r[0],
+            slice_name=r[1],
+            expected_sentiment=r[2],
+            predicted_sentiment=r[3],
+            error_code=r[4],
+        )
+        for r in rows
+    ]
+
+
+def save_execution_plan(conn: sqlite3.Connection, plan: ExecutionPlan) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO execution_plans(
+                plan_id, transformation_id, release_id, scope, snapshot_policy,
+                authorised_budget_usd, coverage_tolerance, expected_publication_generation,
+                created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan.plan_id,
+                plan.transformation_id,
+                plan.release_id,
+                plan.scope,
+                plan.snapshot_policy,
+                plan.authorised_budget_usd,
+                plan.coverage_tolerance,
+                plan.expected_publication_generation,
+                plan.created_by,
+                plan.created_at.isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_execution_plan(conn: sqlite3.Connection, plan_id: str) -> ExecutionPlan:
+    row = conn.execute(
+        """
+        SELECT plan_id, transformation_id, release_id, scope, snapshot_policy,
+               authorised_budget_usd, coverage_tolerance, expected_publication_generation,
+               created_by, created_at
+        FROM execution_plans WHERE plan_id = ?
+        """,
+        (plan_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"ExecutionPlan not found: {plan_id}")
+    return ExecutionPlan(
+        plan_id=row[0],
+        transformation_id=row[1],
+        release_id=row[2],
+        scope=row[3],
+        snapshot_policy=row[4],
+        authorised_budget_usd=float(row[5]),
+        coverage_tolerance=float(row[6]),
+        expected_publication_generation=int(row[7]),
+        created_by=row[8],
+        created_at=datetime.fromisoformat(row[9]),
+    )
+
+
+def get_plan_for_release(conn: sqlite3.Connection, release_id: str) -> ExecutionPlan | None:
+    row = conn.execute(
+        """
+        SELECT plan_id, transformation_id, release_id, scope, snapshot_policy,
+               authorised_budget_usd, coverage_tolerance, expected_publication_generation,
+               created_by, created_at
+        FROM execution_plans WHERE release_id = ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (release_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return ExecutionPlan(
+        plan_id=row[0],
+        transformation_id=row[1],
+        release_id=row[2],
+        scope=row[3],
+        snapshot_policy=row[4],
+        authorised_budget_usd=float(row[5]),
+        coverage_tolerance=float(row[6]),
+        expected_publication_generation=int(row[7]),
+        created_by=row[8],
+        created_at=datetime.fromisoformat(row[9]),
+    )
+
+
+def save_authorisation(conn: sqlite3.Connection, auth: Authorisation) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO authorisations(
+                authorisation_id, transformation_id, kind, actor_id, actor_email,
+                reason, release_id, acceptance_evidence_id, execution_plan_id,
+                expected_generation, budget_amount_usd, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                auth.authorisation_id,
+                auth.transformation_id,
+                auth.kind.value,
+                auth.actor_id,
+                auth.actor_email,
+                auth.reason,
+                auth.release_id,
+                auth.acceptance_evidence_id,
+                auth.execution_plan_id,
+                auth.expected_generation,
+                auth.budget_amount_usd,
+                auth.created_at.isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_authorisation_for_plan(
+    conn: sqlite3.Connection, execution_plan_id: str
+) -> Authorisation | None:
+    row = conn.execute(
+        """
+        SELECT authorisation_id, transformation_id, kind, actor_id, actor_email,
+               reason, release_id, acceptance_evidence_id, execution_plan_id,
+               expected_generation, budget_amount_usd, created_at
+        FROM authorisations
+        WHERE execution_plan_id = ? AND kind = ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (execution_plan_id, AuthorisationKind.PUBLISH_NEW_RELEASE.value),
+    ).fetchone()
+    if row is None:
+        return None
+    return Authorisation(
+        authorisation_id=row[0],
+        transformation_id=row[1],
+        kind=AuthorisationKind(row[2]),
+        actor_id=row[3],
+        actor_email=row[4],
+        reason=row[5],
+        release_id=row[6],
+        acceptance_evidence_id=row[7],
+        execution_plan_id=row[8],
+        expected_generation=row[9],
+        budget_amount_usd=row[10],
+        created_at=datetime.fromisoformat(row[11]),
+    )
+
+
+def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO execution_intents(
+                intent_id, transformation_id, execution_plan_id, release_id,
+                authorisation_id, idempotency_token, status, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                intent.intent_id,
+                intent.transformation_id,
+                intent.execution_plan_id,
+                intent.release_id,
+                intent.authorisation_id,
+                intent.idempotency_token,
+                intent.status,
+                intent.created_by,
+                intent.created_at.isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_execution_intent(conn: sqlite3.Connection, intent_id: str) -> ExecutionIntent:
+    row = conn.execute(
+        """
+        SELECT intent_id, transformation_id, execution_plan_id, release_id,
+               authorisation_id, idempotency_token, status, created_by, created_at
+        FROM execution_intents WHERE intent_id = ?
+        """,
+        (intent_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"ExecutionIntent not found: {intent_id}")
+    return ExecutionIntent(
+        intent_id=row[0],
+        transformation_id=row[1],
+        execution_plan_id=row[2],
+        release_id=row[3],
+        authorisation_id=row[4],
+        idempotency_token=row[5],
+        status=row[6],
+        created_by=row[7],
+        created_at=datetime.fromisoformat(row[8]),
+    )
+
+
+def list_execution_intents(
+    conn: sqlite3.Connection, transformation_id: str
+) -> list[ExecutionIntent]:
+    rows = conn.execute(
+        """
+        SELECT intent_id, transformation_id, execution_plan_id, release_id,
+               authorisation_id, idempotency_token, status, created_by, created_at
+        FROM execution_intents WHERE transformation_id = ?
+        ORDER BY created_at DESC
+        """,
+        (transformation_id,),
+    ).fetchall()
+    return [
+        ExecutionIntent(
+            intent_id=r[0],
+            transformation_id=r[1],
+            execution_plan_id=r[2],
+            release_id=r[3],
+            authorisation_id=r[4],
+            idempotency_token=r[5],
+            status=r[6],
+            created_by=r[7],
+            created_at=datetime.fromisoformat(r[8]),
+        )
+        for r in rows
+    ]
+
+
+def update_execution_intent_status(conn: sqlite3.Connection, intent_id: str, status: str) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "UPDATE execution_intents SET status = ? WHERE intent_id = ?",
+            (status, intent_id),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def create_attempt_and_reserve_budget(
+    conn: sqlite3.Connection,
+    attempt: ExecutionAttempt,
+    reserve_usd: float,
+) -> tuple[bool, float]:
+    """Atomically verify remaining cumulative plan budget and reserve for attempt."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        plan_row = conn.execute(
+            "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
+            (attempt.execution_plan_id,),
+        ).fetchone()
+        if plan_row is None:
+            raise KeyError(f"ExecutionPlan not found: {attempt.execution_plan_id}")
+        extra_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(budget_amount_usd), 0.0)
+            FROM authorisations
+            WHERE execution_plan_id = ? AND kind = ?
+            """,
+            (
+                attempt.execution_plan_id,
+                AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
+            ),
+        ).fetchone()
+        total_budget = float(plan_row[0]) + float(extra_row[0])
+
+        used_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
+            FROM execution_attempts
+            WHERE execution_plan_id = ?
+            """,
+            (attempt.execution_plan_id,),
+        ).fetchone()
+        already_used = float(used_row[0])
+        remaining = total_budget - already_used
+
+        if reserve_usd > remaining + 1e-9:
+            exhausted = attempt.model_copy(
+                update={
+                    "state": AttemptState.BUDGET_EXHAUSTED,
+                    "reserved_budget_usd": 0.0,
+                    "error_message": (
+                        f"Requested reservation ${reserve_usd:.6f} exceeds remaining "
+                        f"plan budget ${remaining:.6f}"
+                    ),
+                    "finished_at": utc_now(),
+                }
+            )
+            _insert_attempt_row(conn, exhausted)
+            conn.execute("COMMIT")
+            return False, remaining
+
+        running = attempt.model_copy(
+            update={
+                "state": AttemptState.RUNNING,
+                "reserved_budget_usd": reserve_usd,
+                "started_at": attempt.started_at or utc_now(),
+            }
+        )
+        _insert_attempt_row(conn, running)
+        conn.execute("COMMIT")
+        return True, remaining - reserve_usd
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _insert_attempt_row(conn: sqlite3.Connection, attempt: ExecutionAttempt) -> None:
+    conn.execute(
+        """
+        INSERT INTO execution_attempts(
+            attempt_id, execution_plan_id, execution_intent_id, transformation_id,
+            release_id, state, source_snapshot_ref, estimated_cost_usd,
+            reserved_budget_usd, recorded_spend_usd, error_message, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            attempt.attempt_id,
+            attempt.execution_plan_id,
+            attempt.execution_intent_id,
+            attempt.transformation_id,
+            attempt.release_id,
+            attempt.state.value,
+            attempt.source_snapshot_ref,
+            attempt.estimated_cost_usd,
+            attempt.reserved_budget_usd,
+            attempt.recorded_spend_usd,
+            attempt.error_message,
+            attempt.started_at.isoformat() if attempt.started_at else None,
+            attempt.finished_at.isoformat() if attempt.finished_at else None,
+        ),
+    )
+
+
+def finalize_execution_attempt(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    *,
+    state: AttemptState,
+    recorded_spend_usd: float,
+    error_message: str | None = None,
+) -> None:
+    """Release reserved budget and record actual spend in one transaction."""
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            UPDATE execution_attempts
+            SET state = ?,
+                reserved_budget_usd = 0.0,
+                recorded_spend_usd = ?,
+                error_message = ?,
+                finished_at = ?
+            WHERE attempt_id = ?
+            """,
+            (
+                state.value,
+                recorded_spend_usd,
+                error_message,
+                utc_now().isoformat(),
+                attempt_id,
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reserve_additional_chunk_budget(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    execution_plan_id: str,
+    chunk_reserve_usd: float,
+) -> tuple[bool, float]:
+    """Atomically reserve budget for the next chunk against cumulative plan budget."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        plan_row = conn.execute(
+            "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
+            (execution_plan_id,),
+        ).fetchone()
+        if plan_row is None:
+            raise KeyError(f"ExecutionPlan not found: {execution_plan_id}")
+        extra_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(budget_amount_usd), 0.0)
+            FROM authorisations
+            WHERE execution_plan_id = ? AND kind = ?
+            """,
+            (
+                execution_plan_id,
+                AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
+            ),
+        ).fetchone()
+        total_budget = float(plan_row[0]) + float(extra_row[0])
+
+        used_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
+            FROM execution_attempts
+            WHERE execution_plan_id = ?
+            """,
+            (execution_plan_id,),
+        ).fetchone()
+        already_used = float(used_row[0])
+        remaining = total_budget - already_used
+        if chunk_reserve_usd > remaining + 1e-9:
+            conn.execute("COMMIT")
+            return False, remaining
+
+        conn.execute(
+            """
+            UPDATE execution_attempts
+            SET reserved_budget_usd = reserved_budget_usd + ?
+            WHERE attempt_id = ?
+            """,
+            (chunk_reserve_usd, attempt_id),
+        )
+        conn.execute("COMMIT")
+        return True, remaining - chunk_reserve_usd
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def settle_chunk_budget(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    released_reserve_usd: float,
+    actual_chunk_spend_usd: float,
+) -> None:
+    """Release chunk reservation and add actual chunk spend atomically."""
+    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
+        raise ValidationPolicyError(
+            f"Actual chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
+            f"worst-case reservation ${released_reserve_usd:.6f}"
+        )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            UPDATE execution_attempts
+            SET reserved_budget_usd = MAX(0.0, reserved_budget_usd - ?),
+                recorded_spend_usd = recorded_spend_usd + ?
+            WHERE attempt_id = ?
+            """,
+            (released_reserve_usd, actual_chunk_spend_usd, attempt_id),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_plan_budget_summary(
+    conn: sqlite3.Connection, execution_plan_id: str
+) -> tuple[float, float, float]:
+    """Return (total_authorised_usd, used_or_reserved_usd, remaining_usd)."""
+    plan_row = conn.execute(
+        "SELECT authorised_budget_usd FROM execution_plans WHERE plan_id = ?",
+        (execution_plan_id,),
+    ).fetchone()
+    if plan_row is None:
+        raise KeyError(f"ExecutionPlan not found: {execution_plan_id}")
+    extra_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(budget_amount_usd), 0.0)
+        FROM authorisations
+        WHERE execution_plan_id = ? AND kind = ?
+        """,
+        (
+            execution_plan_id,
+            AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION.value,
+        ),
+    ).fetchone()
+    total_budget = float(plan_row[0]) + float(extra_row[0])
+    used_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(recorded_spend_usd + reserved_budget_usd), 0.0)
+        FROM execution_attempts
+        WHERE execution_plan_id = ?
+        """,
+        (execution_plan_id,),
+    ).fetchone()
+    used = float(used_row[0])
+    return total_budget, used, total_budget - used
+
+
+def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> ExecutionAttempt:
+    row = conn.execute(
+        """
+        SELECT attempt_id, execution_plan_id, execution_intent_id, transformation_id,
+               release_id, state, source_snapshot_ref, estimated_cost_usd,
+               reserved_budget_usd, recorded_spend_usd, error_message, started_at, finished_at
+        FROM execution_attempts WHERE attempt_id = ?
+        """,
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+    return ExecutionAttempt(
+        attempt_id=row[0],
+        execution_plan_id=row[1],
+        execution_intent_id=row[2],
+        transformation_id=row[3],
+        release_id=row[4],
+        state=AttemptState(row[5]),
+        source_snapshot_ref=row[6],
+        estimated_cost_usd=float(row[7]),
+        reserved_budget_usd=float(row[8]),
+        recorded_spend_usd=float(row[9]),
+        error_message=row[10],
+        started_at=datetime.fromisoformat(row[11]) if row[11] else None,
+        finished_at=datetime.fromisoformat(row[12]) if row[12] else None,
+    )
+
+
+def get_latest_attempt_for_plan(
+    conn: sqlite3.Connection, execution_plan_id: str
+) -> ExecutionAttempt | None:
+    row = conn.execute(
+        """
+        SELECT attempt_id FROM execution_attempts
+        WHERE execution_plan_id = ?
+        ORDER BY COALESCE(started_at, finished_at) DESC LIMIT 1
+        """,
+        (execution_plan_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return get_execution_attempt(conn, row[0])
+
+
+def create_publication_intent(conn: sqlite3.Connection, intent: PublicationIntent) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO publication_intents(
+                publication_id, transformation_id, release_id, authorisation_id,
+                authorisation_kind, execution_plan_id, execution_attempt_id,
+                expected_generation, status, created_by, created_at, reconciled_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                intent.publication_id,
+                intent.transformation_id,
+                intent.release_id,
+                intent.authorisation_id,
+                intent.authorisation_kind.value,
+                intent.execution_plan_id,
+                intent.execution_attempt_id,
+                intent.expected_generation,
+                intent.status,
+                intent.created_by,
+                intent.created_at.isoformat(),
+                intent.reconciled_at.isoformat() if intent.reconciled_at else None,
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def update_publication_intent_status(
+    conn: sqlite3.Connection, publication_id: str, status: str
+) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            UPDATE publication_intents
+            SET status = ?, reconciled_at = ?
+            WHERE publication_id = ?
+            """,
+            (status, utc_now().isoformat(), publication_id),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_publication_intent(conn: sqlite3.Connection, publication_id: str) -> PublicationIntent:
+    row = conn.execute(
+        """
+        SELECT publication_id, transformation_id, release_id, authorisation_id,
+               authorisation_kind, execution_plan_id, execution_attempt_id,
+               expected_generation, status, created_by, created_at, reconciled_at
+        FROM publication_intents WHERE publication_id = ?
+        """,
+        (publication_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"PublicationIntent not found: {publication_id}")
+    return PublicationIntent(
+        publication_id=row[0],
+        transformation_id=row[1],
+        release_id=row[2],
+        authorisation_id=row[3],
+        authorisation_kind=AuthorisationKind(row[4]),
+        execution_plan_id=row[5],
+        execution_attempt_id=row[6],
+        expected_generation=int(row[7]),
+        status=row[8],
+        created_by=row[9],
+        created_at=datetime.fromisoformat(row[10]),
+        reconciled_at=datetime.fromisoformat(row[11]) if row[11] else None,
+    )
+
+
+def get_daily_production_spend(
+    conn: sqlite3.Connection, transformation_id: str, spend_date: str
+) -> float:
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(amount_usd), 0.0) FROM production_spend_ledger
+        WHERE transformation_id = ? AND spend_date = ?
+        """,
+        (transformation_id, spend_date),
+    ).fetchone()
+    return float(row[0]) if row is not None else 0.0
+
+
+def record_production_spend(
+    conn: sqlite3.Connection,
+    spend_id: str,
+    transformation_id: str,
+    spend_date: str,
+    amount_usd: float,
+) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO production_spend_ledger(
+                spend_id, transformation_id, spend_date, amount_usd, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (spend_id, transformation_id, spend_date, amount_usd, utc_now().isoformat()),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def record_audit_event(conn: sqlite3.Connection, event: AuditEvent) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            INSERT INTO audit_events(
+                event_id, transformation_id, event_type, actor_user_id, actor_email,
+                acting_principal, object_id, details_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_id,
+                event.transformation_id,
+                event.event_type,
+                event.actor_user_id,
+                event.actor_email,
+                event.acting_principal,
+                event.object_id,
+                event.details_json,
+                event.created_at.isoformat(),
+            ),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def list_audit_events(conn: sqlite3.Connection, transformation_id: str) -> list[AuditEvent]:
+    rows = conn.execute(
+        """
+        SELECT event_id, transformation_id, event_type, actor_user_id, actor_email,
+               acting_principal, object_id, details_json, created_at
+        FROM audit_events
+        WHERE transformation_id = ?
+        ORDER BY created_at ASC
+        """,
+        (transformation_id,),
+    ).fetchall()
+    return [
+        AuditEvent(
+            event_id=r[0],
+            transformation_id=r[1],
+            event_type=r[2],
+            actor_user_id=r[3],
+            actor_email=r[4],
+            acting_principal=r[5],
+            object_id=r[6],
+            details_json=r[7],
+            created_at=datetime.fromisoformat(r[8]),
+        )
+        for r in rows
+    ]

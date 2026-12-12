@@ -1,0 +1,872 @@
+"""Explicit DuckDB data-plane persistence functions (ADR-0001, ADR-0002, ADR-0006, ADR-0008)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from semanticops.domain.hashing import (
+    build_duckdb_current_results_view_sql,
+    current_results_view_name,
+    duckdb_deletion_where_sql,
+)
+from semanticops.domain.models import (
+    AuthorisationKind,
+    DeletionSemantics,
+    FieldSpec,
+    InferenceOutcome,
+    PublicationRecord,
+    TransformationContract,
+    TransformationManifest,
+    utc_now,
+)
+
+
+class PublicationConflictError(RuntimeError):
+    """Raised when publication_history expected generation does not match."""
+
+
+@dataclass(frozen=True)
+class SourceRow:
+    record_id: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ViewPendingRow:
+    record_id: str
+    input_revision: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class WriteSummary:
+    valid_inserted: int
+    valid_skipped_existing: int
+    skipped_erased: int
+    failures_recorded: int
+
+
+def connect_dp(db_path: Path) -> duckdb.DuckDBPyConnection:
+    """Open DuckDB data-plane connection pinned to UTC session timezone."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = duckdb.connect(str(db_path))
+    conn.execute("SET TimeZone = 'UTC'")
+    return conn
+
+
+def init_dp_schema(conn: duckdb.DuckDBPyConnection) -> None:
+    """Initialize source table, history simulation, results, production_runs, and pub history."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS customer_conversations (
+            conversation_id VARCHAR PRIMARY KEY,
+            language VARCHAR,
+            text VARCHAR,
+            updated_at VARCHAR
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_conversations_history (
+            conversation_id VARCHAR NOT NULL,
+            source_version INTEGER NOT NULL,
+            language VARCHAR,
+            text VARCHAR,
+            updated_at VARCHAR,
+            is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+            PRIMARY KEY (conversation_id, source_version)
+        );
+
+        CREATE TABLE IF NOT EXISTS erased_records (
+            input_record_id VARCHAR PRIMARY KEY,
+            erased_at VARCHAR NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS production_runs (
+            run_id VARCHAR PRIMARY KEY,
+            transformation_id VARCHAR NOT NULL,
+            release_id VARCHAR NOT NULL,
+            spend_date VARCHAR NOT NULL,
+            reserved_budget_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (reserved_budget_usd >= 0.0),
+            recorded_spend_usd DOUBLE NOT NULL DEFAULT 0.0 CHECK (recorded_spend_usd >= 0.0),
+            status VARCHAR NOT NULL,
+            started_at VARCHAR NOT NULL,
+            finished_at VARCHAR
+        );
+
+        CREATE TABLE IF NOT EXISTS results (
+            transformation_id VARCHAR NOT NULL,
+            input_record_id VARCHAR NOT NULL,
+            input_revision VARCHAR NOT NULL,
+            release_id VARCHAR NOT NULL,
+            result_json VARCHAR NOT NULL,
+            processed_at VARCHAR NOT NULL,
+            execution_attempt_id VARCHAR,
+            PRIMARY KEY (transformation_id, input_record_id, input_revision, release_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS result_failures (
+            transformation_id VARCHAR NOT NULL,
+            input_record_id VARCHAR NOT NULL,
+            input_revision VARCHAR NOT NULL,
+            release_id VARCHAR NOT NULL,
+            retry_count INTEGER NOT NULL CHECK (retry_count >= 1),
+            last_error_code VARCHAR NOT NULL,
+            last_failed_at VARCHAR NOT NULL,
+            PRIMARY KEY (transformation_id, input_record_id, input_revision, release_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS publication_history (
+            transformation_id VARCHAR NOT NULL,
+            generation INTEGER NOT NULL CHECK (generation >= 1),
+            previous_generation INTEGER NOT NULL CHECK (previous_generation = generation - 1),
+            publication_id VARCHAR NOT NULL UNIQUE,
+            release_id VARCHAR NOT NULL,
+            manifest_json VARCHAR NOT NULL,
+            authorisation_id VARCHAR NOT NULL,
+            authorisation_kind VARCHAR NOT NULL,
+            execution_plan_id VARCHAR,
+            execution_attempt_id VARCHAR,
+            source_snapshot_ref VARCHAR NOT NULL,
+            published_by VARCHAR NOT NULL,
+            published_at VARCHAR NOT NULL,
+            PRIMARY KEY (transformation_id, generation)
+        );
+        """
+    )
+
+
+def ensure_current_results_view(
+    conn: duckdb.DuckDBPyConnection,
+    spec: TransformationContract | TransformationManifest,
+) -> str:
+    """Create or replace contract-generated v_<transformation_id>_current_results view."""
+    ddl = build_duckdb_current_results_view_sql(spec)
+    conn.execute(ddl)
+    return current_results_view_name(spec.transformation_id)
+
+
+def seed_source_conversations(
+    conn: duckdb.DuckDBPyConnection, rows: Sequence[dict[str, Any]]
+) -> int:
+    """Seed or upsert rows into customer_conversations and append history version."""
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        next_ver_row = conn.execute(
+            "SELECT COALESCE(MAX(source_version), 0) + 1 FROM customer_conversations_history"
+        ).fetchone()
+        ver = int(next_ver_row[0]) if next_ver_row is not None else 1
+        for r in rows:
+            conn.execute(
+                """
+                INSERT INTO customer_conversations(conversation_id, language, text, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (conversation_id) DO UPDATE SET
+                    language = excluded.language,
+                    text = excluded.text,
+                    updated_at = excluded.updated_at
+                """,
+                [r["conversation_id"], r["language"], r["text"], r["updated_at"]],
+            )
+            conn.execute(
+                """
+                INSERT INTO customer_conversations_history(
+                    conversation_id, source_version, language, text, updated_at, is_deleted
+                ) VALUES (?, ?, ?, ?, ?, FALSE)
+                """,
+                [r["conversation_id"], ver, r["language"], r["text"], r["updated_at"]],
+            )
+        conn.execute("COMMIT")
+        return ver
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def update_source_conversation(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    conversation_id: str,
+    language: str | None,
+    text: str | None,
+    updated_at: str | None = None,
+) -> int:
+    """Correct an existing conversation row and append new source_version."""
+    ts = updated_at or utc_now().isoformat()
+    return seed_source_conversations(
+        conn,
+        [
+            {
+                "conversation_id": conversation_id,
+                "language": language,
+                "text": text,
+                "updated_at": ts,
+            }
+        ],
+    )
+
+
+def insert_late_arrival(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    conversation_id: str,
+    language: str | None,
+    text: str | None,
+    updated_at: str | None = None,
+) -> int:
+    """Insert a late-arriving conversation and append new source_version."""
+    return update_source_conversation(
+        conn,
+        conversation_id=conversation_id,
+        language=language,
+        text=text,
+        updated_at=updated_at,
+    )
+
+
+def erase_source_conversation(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    conversation_id: str,
+) -> int:
+    """Hard-delete a source record, record PII-free erasure tombstone, and purge its results."""
+    now_iso = utc_now().isoformat()
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        next_ver_row = conn.execute(
+            "SELECT COALESCE(MAX(source_version), 0) + 1 FROM customer_conversations_history"
+        ).fetchone()
+        ver = int(next_ver_row[0]) if next_ver_row is not None else 1
+
+        conn.execute(
+            "DELETE FROM customer_conversations WHERE conversation_id = ?",
+            [conversation_id],
+        )
+        conn.execute(
+            """
+            INSERT INTO customer_conversations_history(
+                conversation_id, source_version, language, text, updated_at, is_deleted
+            ) VALUES (?, ?, NULL, NULL, ?, TRUE)
+            """,
+            [conversation_id, ver, now_iso],
+        )
+        conn.execute(
+            """
+            INSERT INTO erased_records(input_record_id, erased_at)
+            VALUES (?, ?)
+            ON CONFLICT (input_record_id) DO UPDATE SET erased_at = excluded.erased_at
+            """,
+            [conversation_id, now_iso],
+        )
+        conn.execute("DELETE FROM results WHERE input_record_id = ?", [conversation_id])
+        conn.execute("DELETE FROM result_failures WHERE input_record_id = ?", [conversation_id])
+        conn.execute("COMMIT")
+        return ver
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_latest_source_version(conn: duckdb.DuckDBPyConnection) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(source_version), 0) FROM customer_conversations_history"
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def load_live_source_rows(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    source_table: str,
+    source_record_id: str,
+    input_fields: Sequence[FieldSpec],
+    deletion_semantics: DeletionSemantics,
+) -> list[SourceRow]:
+    """Read active rows from the configured source table honoring deletion_semantics."""
+    fields_sql = ", ".join(f.name for f in input_fields)
+    where_sql = duckdb_deletion_where_sql(deletion_semantics, table_alias="src")
+    rows = conn.execute(
+        f"SELECT src.{source_record_id}, {fields_sql} "
+        f"FROM {source_table} src {where_sql} ORDER BY src.{source_record_id}"
+    ).fetchall()
+    result: list[SourceRow] = []
+    for row in rows:
+        payload = {f.name: row[idx + 1] for idx, f in enumerate(input_fields)}
+        result.append(SourceRow(record_id=str(row[0]), payload=payload))
+    return result
+
+
+def load_snapshot_source_rows(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    source_table: str,
+    source_record_id: str,
+    input_fields: Sequence[FieldSpec],
+    source_version: int,
+) -> list[SourceRow]:
+    """Read source state pinned at source_version (simulating Delta VERSION AS OF V)."""
+    fields_sql = ", ".join(f.name for f in input_fields)
+    rows = conn.execute(
+        f"""
+        SELECT {source_record_id}, {fields_sql}
+        FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY {source_record_id} ORDER BY source_version DESC
+            ) AS rn
+            FROM {source_table}_history
+            WHERE source_version <= ?
+        )
+        WHERE rn = 1 AND is_deleted = FALSE
+        ORDER BY {source_record_id}
+        """,
+        [source_version],
+    ).fetchall()
+    result: list[SourceRow] = []
+    for row in rows:
+        payload = {f.name: row[idx + 1] for idx, f in enumerate(input_fields)}
+        result.append(SourceRow(record_id=str(row[0]), payload=payload))
+    return result
+
+
+def query_pending_from_view(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    transformation_id: str,
+    source_table: str,
+    source_record_id: str,
+    input_fields: Sequence[FieldSpec],
+) -> list[ViewPendingRow]:
+    """Read PENDING records with their SQL-computed input_revision directly from the view."""
+    view_name = current_results_view_name(transformation_id)
+    fields_sql = ", ".join(f"src.{f.name}" for f in input_fields)
+    rows = conn.execute(
+        f"""
+        SELECT v.input_record_id, v.input_revision, {fields_sql}
+        FROM {view_name} v
+        JOIN {source_table} src ON src.{source_record_id} = v.input_record_id
+        WHERE v.result_status = 'PENDING'
+        ORDER BY v.input_record_id ASC
+        """
+    ).fetchall()
+    pending: list[ViewPendingRow] = []
+    for row in rows:
+        payload = {f.name: row[idx + 2] for idx, f in enumerate(input_fields)}
+        pending.append(
+            ViewPendingRow(
+                record_id=str(row[0]),
+                input_revision=str(row[1]),
+                payload=payload,
+            )
+        )
+    return pending
+
+
+def create_production_run(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    run_id: str,
+    transformation_id: str,
+    release_id: str,
+    spend_date: str,
+) -> None:
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute(
+            """
+            INSERT INTO production_runs(
+                run_id, transformation_id, release_id, spend_date,
+                reserved_budget_usd, recorded_spend_usd, status, started_at, finished_at
+            ) VALUES (?, ?, ?, ?, 0.0, 0.0, 'RUNNING', ?, NULL)
+            """,
+            [run_id, transformation_id, release_id, spend_date, utc_now().isoformat()],
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reserve_production_chunk_budget(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    run_id: str,
+    transformation_id: str,
+    spend_date: str,
+    chunk_reserve_usd: float,
+    max_cost_per_run: float,
+    max_daily_cost: float,
+) -> bool:
+    """Atomically reserve chunk budget against both per-run and daily production caps."""
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        run_row = conn.execute(
+            "SELECT reserved_budget_usd + recorded_spend_usd FROM production_runs WHERE run_id = ?",
+            [run_id],
+        ).fetchone()
+        run_used = float(run_row[0]) if run_row is not None else 0.0
+
+        day_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(reserved_budget_usd + recorded_spend_usd), 0.0)
+            FROM production_runs
+            WHERE transformation_id = ? AND spend_date = ?
+            """,
+            [transformation_id, spend_date],
+        ).fetchone()
+        day_used = float(day_row[0]) if day_row is not None else 0.0
+
+        if (
+            run_used + chunk_reserve_usd > max_cost_per_run + 1e-9
+            or day_used + chunk_reserve_usd > max_daily_cost + 1e-9
+        ):
+            conn.execute("COMMIT")
+            return False
+
+        conn.execute(
+            """
+            UPDATE production_runs
+            SET reserved_budget_usd = reserved_budget_usd + ?
+            WHERE run_id = ?
+            """,
+            [chunk_reserve_usd, run_id],
+        )
+        conn.execute("COMMIT")
+        return True
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def settle_production_chunk_budget(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    run_id: str,
+    released_reserve_usd: float,
+    actual_chunk_spend_usd: float,
+) -> None:
+    """Release chunk reservation and add actual spend to production_runs."""
+    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
+        raise ValueError(
+            f"Actual production chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
+            f"worst-case reservation ${released_reserve_usd:.6f}"
+        )
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute(
+            """
+            UPDATE production_runs
+            SET reserved_budget_usd = GREATEST(0.0, reserved_budget_usd - ?),
+                recorded_spend_usd = recorded_spend_usd + ?
+            WHERE run_id = ?
+            """,
+            [released_reserve_usd, actual_chunk_spend_usd, run_id],
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def finish_production_run(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    run_id: str,
+    recorded_spend_usd: float | None = None,
+    status: str = "SUCCEEDED",
+) -> None:
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        if recorded_spend_usd is None:
+            conn.execute(
+                """
+                UPDATE production_runs
+                SET reserved_budget_usd = 0.0, status = ?, finished_at = ?
+                WHERE run_id = ?
+                """,
+                [status, utc_now().isoformat(), run_id],
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE production_runs
+                SET reserved_budget_usd = 0.0, recorded_spend_usd = ?, status = ?, finished_at = ?
+                WHERE run_id = ?
+                """,
+                [recorded_spend_usd, status, utc_now().isoformat(), run_id],
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_daily_production_spend_dp(
+    conn: duckdb.DuckDBPyConnection, transformation_id: str, spend_date: str
+) -> float:
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(reserved_budget_usd + recorded_spend_usd), 0.0)
+        FROM production_runs
+        WHERE transformation_id = ? AND spend_date = ?
+        """,
+        [transformation_id, spend_date],
+    ).fetchone()
+    return float(row[0]) if row is not None else 0.0
+
+
+def get_committed_result_keys(
+    conn: duckdb.DuckDBPyConnection, transformation_id: str, release_id: str
+) -> set[tuple[str, str]]:
+    rows = conn.execute(
+        """
+        SELECT input_record_id, input_revision
+        FROM results
+        WHERE transformation_id = ? AND release_id = ?
+        """,
+        [transformation_id, release_id],
+    ).fetchall()
+    return {(str(r[0]), str(r[1])) for r in rows}
+
+
+def get_exhausted_failure_keys(
+    conn: duckdb.DuckDBPyConnection,
+    transformation_id: str,
+    release_id: str,
+    max_retries: int,
+) -> set[tuple[str, str]]:
+    rows = conn.execute(
+        """
+        SELECT input_record_id, input_revision
+        FROM result_failures
+        WHERE transformation_id = ? AND release_id = ? AND retry_count >= ?
+        """,
+        [transformation_id, release_id, max_retries],
+    ).fetchall()
+    return {(str(r[0]), str(r[1])) for r in rows}
+
+
+def write_results_batch(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    transformation_id: str,
+    source_table: str,
+    source_record_id: str,
+    deletion_semantics: DeletionSemantics,
+    release_id: str,
+    outcomes: Sequence[InferenceOutcome],
+    execution_attempt_id: str | None,
+) -> WriteSummary:
+    """First-valid-write-wins into results with hard & soft deletion erasure guard."""
+    now_iso = utc_now().isoformat()
+    erased_ids = {
+        str(r[0]) for r in conn.execute("SELECT input_record_id FROM erased_records").fetchall()
+    }
+    where_sql = duckdb_deletion_where_sql(deletion_semantics, table_alias="src")
+    live_ids = {
+        str(r[0])
+        for r in conn.execute(
+            f"SELECT src.{source_record_id} FROM {source_table} src {where_sql}"
+        ).fetchall()
+    }
+
+    valid_inserted = 0
+    valid_skipped = 0
+    skipped_erased = 0
+    failures_recorded = 0
+
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        for outcome in outcomes:
+            if outcome.input_record_id in erased_ids or outcome.input_record_id not in live_ids:
+                skipped_erased += 1
+                continue
+
+            if outcome.output is not None:
+                existing = conn.execute(
+                    """
+                    SELECT 1 FROM results
+                    WHERE transformation_id = ? AND input_record_id = ?
+                      AND input_revision = ? AND release_id = ?
+                    """,
+                    [
+                        transformation_id,
+                        outcome.input_record_id,
+                        outcome.input_revision,
+                        release_id,
+                    ],
+                ).fetchone()
+                if existing is not None:
+                    valid_skipped += 1
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO results(
+                        transformation_id, input_record_id, input_revision, release_id,
+                        result_json, processed_at, execution_attempt_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    [
+                        transformation_id,
+                        outcome.input_record_id,
+                        outcome.input_revision,
+                        release_id,
+                        outcome.output.model_dump_json(),
+                        now_iso,
+                        execution_attempt_id,
+                    ],
+                )
+                valid_inserted += 1
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO result_failures(
+                        transformation_id, input_record_id, input_revision, release_id,
+                        retry_count, last_error_code, last_failed_at
+                    ) VALUES (?, ?, ?, ?, 1, ?, ?)
+                    ON CONFLICT (transformation_id, input_record_id, input_revision, release_id)
+                    DO UPDATE SET
+                        retry_count = result_failures.retry_count + 1,
+                        last_error_code = excluded.last_error_code,
+                        last_failed_at = excluded.last_failed_at
+                    """,
+                    [
+                        transformation_id,
+                        outcome.input_record_id,
+                        outcome.input_revision,
+                        release_id,
+                        outcome.error_code or "INVALID_OUTPUT",
+                        now_iso,
+                    ],
+                )
+                failures_recorded += 1
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    return WriteSummary(
+        valid_inserted=valid_inserted,
+        valid_skipped_existing=valid_skipped,
+        skipped_erased=skipped_erased,
+        failures_recorded=failures_recorded,
+    )
+
+
+def sweep_erased_results(conn: duckdb.DuckDBPyConnection) -> int:
+    """Post-attempt erasure sweep closing any TOCTOU window (ADR-0005)."""
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        before_row = conn.execute("SELECT COUNT(*) FROM results").fetchone()
+        before = int(before_row[0]) if before_row else 0
+        conn.execute(
+            """
+            DELETE FROM results
+            WHERE input_record_id IN (SELECT input_record_id FROM erased_records)
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM result_failures
+            WHERE input_record_id IN (SELECT input_record_id FROM erased_records)
+            """
+        )
+        after_row = conn.execute("SELECT COUNT(*) FROM results").fetchone()
+        after = int(after_row[0]) if after_row else 0
+        conn.execute("COMMIT")
+        return before - after
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_current_generation(conn: duckdb.DuckDBPyConnection, transformation_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(generation), 0) FROM publication_history WHERE transformation_id = ?",
+        [transformation_id],
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def get_current_publication(
+    conn: duckdb.DuckDBPyConnection, transformation_id: str
+) -> PublicationRecord | None:
+    row = conn.execute(
+        """
+        SELECT publication_id, transformation_id, generation, previous_generation,
+               release_id, manifest_json, authorisation_id, authorisation_kind,
+               execution_plan_id, execution_attempt_id, source_snapshot_ref,
+               published_by, published_at
+        FROM publication_history
+        WHERE transformation_id = ?
+        ORDER BY generation DESC LIMIT 1
+        """,
+        [transformation_id],
+    ).fetchone()
+    if row is None:
+        return None
+    return _row_to_pub(row)
+
+
+def lookup_publication_by_id(
+    conn: duckdb.DuckDBPyConnection, publication_id: str
+) -> PublicationRecord | None:
+    row = conn.execute(
+        """
+        SELECT publication_id, transformation_id, generation, previous_generation,
+               release_id, manifest_json, authorisation_id, authorisation_kind,
+               execution_plan_id, execution_attempt_id, source_snapshot_ref,
+               published_by, published_at
+        FROM publication_history
+        WHERE publication_id = ?
+        """,
+        [publication_id],
+    ).fetchone()
+    return _row_to_pub(row) if row is not None else None
+
+
+def list_publications(
+    conn: duckdb.DuckDBPyConnection, transformation_id: str
+) -> list[PublicationRecord]:
+    rows = conn.execute(
+        """
+        SELECT publication_id, transformation_id, generation, previous_generation,
+               release_id, manifest_json, authorisation_id, authorisation_kind,
+               execution_plan_id, execution_attempt_id, source_snapshot_ref,
+               published_by, published_at
+        FROM publication_history
+        WHERE transformation_id = ?
+        ORDER BY generation ASC
+        """,
+        [transformation_id],
+    ).fetchall()
+    return [_row_to_pub(r) for r in rows]
+
+
+def _row_to_pub(row: tuple[Any, ...]) -> PublicationRecord:
+    return PublicationRecord(
+        publication_id=str(row[0]),
+        transformation_id=str(row[1]),
+        generation=int(row[2]),
+        previous_generation=int(row[3]),
+        release_id=str(row[4]),
+        manifest_json=str(row[5]),
+        authorisation_id=str(row[6]),
+        authorisation_kind=AuthorisationKind(str(row[7])),
+        execution_plan_id=str(row[8]) if row[8] is not None else None,
+        execution_attempt_id=str(row[9]) if row[9] is not None else None,
+        source_snapshot_ref=str(row[10]),
+        published_by=str(row[11]),
+        published_at=datetime.fromisoformat(str(row[12])),
+    )
+
+
+def commit_publication(
+    conn: duckdb.DuckDBPyConnection, record: PublicationRecord
+) -> PublicationRecord:
+    """Conditionally insert publication row iff current MAX(generation) == previous_generation."""
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        existing_by_id = conn.execute(
+            """
+            SELECT publication_id, transformation_id, generation, previous_generation,
+                   release_id, manifest_json, authorisation_id, authorisation_kind,
+                   execution_plan_id, execution_attempt_id, source_snapshot_ref,
+                   published_by, published_at
+            FROM publication_history
+            WHERE publication_id = ?
+            """,
+            [record.publication_id],
+        ).fetchone()
+        if existing_by_id is not None:
+            conn.execute("COMMIT")
+            return _row_to_pub(existing_by_id)
+
+        curr_row = conn.execute(
+            """
+            SELECT COALESCE(MAX(generation), 0)
+            FROM publication_history
+            WHERE transformation_id = ?
+            """,
+            [record.transformation_id],
+        ).fetchone()
+        curr_gen = int(curr_row[0]) if curr_row is not None else 0
+        if curr_gen != record.previous_generation:
+            raise PublicationConflictError(
+                f"Expected generation {record.previous_generation}, but data plane is at {curr_gen}"
+            )
+
+        conn.execute(
+            """
+            INSERT INTO publication_history(
+                transformation_id, generation, previous_generation, publication_id,
+                release_id, manifest_json, authorisation_id, authorisation_kind,
+                execution_plan_id, execution_attempt_id, source_snapshot_ref,
+                published_by, published_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                record.transformation_id,
+                record.generation,
+                record.previous_generation,
+                record.publication_id,
+                record.release_id,
+                record.manifest_json,
+                record.authorisation_id,
+                record.authorisation_kind.value,
+                record.execution_plan_id,
+                record.execution_attempt_id,
+                record.source_snapshot_ref,
+                record.published_by,
+                record.published_at.isoformat(),
+            ],
+        )
+        conn.execute("COMMIT")
+        return record
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def query_current_results(
+    conn: duckdb.DuckDBPyConnection, transformation_id: str
+) -> list[dict[str, Any]]:
+    """Query v_<transformation_id>_current_results into structured dicts."""
+    view_name = current_results_view_name(transformation_id)
+    rows = conn.execute(
+        f"""
+        SELECT v.transformation_id, v.generation, v.release_id, v.input_record_id,
+               v.input_revision, v.result_json, v.execution_attempt_id,
+               v.processed_at, v.failure_error_code, v.result_status,
+               src.language, src.text
+        FROM {view_name} v
+        JOIN customer_conversations src ON src.conversation_id = v.input_record_id
+        ORDER BY v.input_record_id ASC
+        """
+    ).fetchall()
+    output: list[dict[str, Any]] = []
+    for r in rows:
+        parsed = json.loads(r[5]) if r[5] is not None else None
+        output.append(
+            {
+                "transformation_id": r[0],
+                "generation": r[1],
+                "release_id": r[2],
+                "input_record_id": r[3],
+                "input_revision": r[4],
+                "sentiment": parsed["sentiment"] if parsed else None,
+                "explanation": parsed["explanation"] if parsed else None,
+                "execution_attempt_id": r[6],
+                "processed_at": r[7],
+                "failure_error_code": r[8],
+                "result_status": r[9],
+                "language": r[10],
+                "text": r[11],
+            }
+        )
+    return output

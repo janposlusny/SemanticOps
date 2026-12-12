@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -131,6 +131,17 @@ def _classify(
     return classify_text(text=text, language=language, prompt_text=prompt_text, config=config)
 
 
+def _classify_record(
+    payload: dict[str, Any], release: ResolvedRelease, infer: Classifier = _classify
+) -> InferenceResult:
+    return infer(
+        str(payload.get("text") or ""),
+        str(payload.get("language") or "en"),
+        release.prompt_text,
+        release.inference_config,
+    )
+
+
 def load_eval_dataset(path: Path) -> list[EvalDatasetRow]:
     return [
         EvalDatasetRow(
@@ -150,7 +161,7 @@ def load_source_jsonl(path: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _require_role(actor: ActorContext, allowed: set[Role], action: str) -> None:
+def _require_role(actor: ActorContext, allowed: Collection[Role], action: str) -> None:
     if actor.roles.isdisjoint(allowed):
         raise AuthorizationError(
             f"Actor {actor.email} ({sorted(r.value for r in actor.roles)}) "
@@ -164,15 +175,7 @@ def _filter_acceptance_evidence_for_actor(
     """Restrict acceptance metrics, confusion matrix, and slice scores from stakeholders."""
     privileged = {Role.REVIEWER, Role.OPERATOR, Role.GOVERNANCE, Role.EXECUTION}
     if actor.roles.isdisjoint(privileged):
-        return StakeholderAcceptanceView(
-            evidence_id=ev.evidence_id,
-            transformation_id=ev.transformation_id,
-            release_id=ev.release_id,
-            acceptance_dataset_version=ev.acceptance_dataset_version,
-            gate_passed=ev.gate_passed,
-            gate_outcomes=ev.gate_outcomes,
-            created_at=ev.created_at,
-        )
+        return StakeholderAcceptanceView.model_validate(ev, from_attributes=True)
     return ev
 
 
@@ -216,7 +219,6 @@ class SemanticOpsService:
         actor: ActorContext,
         object_id: str,
         details: dict[str, Any],
-        acting_principal: str = "semanticops-app-sp",
     ) -> None:
         # Never log raw conversation text in audit events (ADR-0005).
         sqlite_cp.record_audit_event(
@@ -227,7 +229,7 @@ class SemanticOpsService:
                 event_type=event_type,
                 actor_user_id=actor.user_id,
                 actor_email=actor.email,
-                acting_principal=acting_principal,
+                acting_principal="semanticops-app-sp",
                 object_id=object_id,
                 details_json=json.dumps(details, sort_keys=True),
                 created_at=utc_now(),
@@ -278,8 +280,6 @@ class SemanticOpsService:
         notes: str = "",
     ) -> Draft:
         _require_role(actor, {Role.STAKEHOLDER, Role.OPERATOR}, "create_draft")
-        contract = sqlite_cp.get_latest_contract(self.cp_conn, transformation_id)
-        validate_inference_config(inference_config, contract)
         now = utc_now()
         draft = Draft(
             draft_id=f"drf_{uuid.uuid4().hex[:12]}",
@@ -291,15 +291,7 @@ class SemanticOpsService:
             created_at=now,
             updated_at=now,
         )
-        sqlite_cp.save_draft(self.cp_conn, draft)
-        self._audit(
-            transformation_id=transformation_id,
-            event_type="DRAFT_CREATED",
-            actor=actor,
-            object_id=draft.draft_id,
-            details={"model_endpoint": inference_config.model_endpoint},
-        )
-        return draft
+        return self._save_draft(actor, draft, "DRAFT_CREATED")
 
     def update_draft(
         self,
@@ -312,8 +304,6 @@ class SemanticOpsService:
     ) -> Draft:
         _require_role(actor, {Role.STAKEHOLDER, Role.OPERATOR}, "update_draft")
         draft = sqlite_cp.get_draft(self.cp_conn, draft_id)
-        contract = sqlite_cp.get_latest_contract(self.cp_conn, draft.transformation_id)
-        validate_inference_config(inference_config, contract)
         updated = draft.model_copy(
             update={
                 "prompt_text": prompt_text,
@@ -322,15 +312,20 @@ class SemanticOpsService:
                 "updated_at": utc_now(),
             }
         )
-        sqlite_cp.save_draft(self.cp_conn, updated)
+        return self._save_draft(actor, updated, "DRAFT_UPDATED")
+
+    def _save_draft(self, actor: ActorContext, draft: Draft, event_type: str) -> Draft:
+        contract = sqlite_cp.get_latest_contract(self.cp_conn, draft.transformation_id)
+        validate_inference_config(draft.inference_config, contract)
+        sqlite_cp.save_draft(self.cp_conn, draft)
         self._audit(
             transformation_id=draft.transformation_id,
-            event_type="DRAFT_UPDATED",
+            event_type=event_type,
             actor=actor,
             object_id=draft.draft_id,
-            details={"model_endpoint": inference_config.model_endpoint},
+            details={"model_endpoint": draft.inference_config.model_endpoint},
         )
-        return updated
+        return draft
 
     def _prepare_acceptance(
         self,
@@ -557,11 +552,10 @@ class SemanticOpsService:
             fail(str(exc))
             raise
 
-        bound = min(batch.total_micros, usd_to_micros_floor(contract.cost_limits.max_eval_cost))
-        if confirmed_micros > bound:
+        if confirmed_micros > batch.total_micros:
             msg = (
                 f"Acceptance inference spend ${micros_to_usd(confirmed_micros):.6f} exceeded "
-                f"reserved/allowed bound ${micros_to_usd(bound):.6f}"
+                f"reserved/allowed bound ${micros_to_usd(batch.total_micros):.6f}"
             )
             fail(msg, overrun=True)
             self._audit(
@@ -719,30 +713,24 @@ class SemanticOpsService:
                     latest is not None and latest.expected_publication_generation == expected_gen
                 )
                 if existing.state == ManifestState.SUBMITTED and same_generation:
-                    # Only resume a failed submission with no active run or comparable evidence.
-                    if sqlite_cp.has_active_acceptance_intent(
-                        self.cp_conn, release_id, batch.version
-                    ) or sqlite_cp.has_comparable_acceptance_evidence(
+                    # Resume a failed submission on its original plan.
+                    plan = latest
+                    blocked = sqlite_cp.has_active_run_or_matching_evidence(
                         self.cp_conn,
                         release_id=release_id,
                         acceptance_dataset_version=batch.version,
                         acceptance_dataset_hash=batch.dataset_hash,
                         evaluation_impl_version=evaluation_domain.EVALUATION_IMPL_VERSION,
                         baseline_release_id=base_release_id,
-                    ):
-                        raise StateTransitionError(
-                            f"Manifest {release_id} already exists in state {existing.state.value}"
-                        )
-                    plan = latest
-                elif is_published or (
-                    same_generation
-                    and existing.state
-                    not in (
+                    )
+                else:
+                    closed = existing.state in {
                         ManifestState.REJECTED,
                         ManifestState.WITHDRAWN,
                         ManifestState.SUPERSEDED,
-                    )
-                ):
+                    }
+                    blocked = is_published or (same_generation and not closed)
+                if blocked:
                     raise StateTransitionError(
                         f"Manifest {release_id} already exists in state {existing.state.value}"
                     )
@@ -848,9 +836,7 @@ class SemanticOpsService:
             "get_acceptance_evidence_summary",
         )
         ev = sqlite_cp.get_latest_acceptance_evidence(self.cp_conn, release_id)
-        if ev is None:
-            return None
-        return _filter_acceptance_evidence_for_actor(actor, ev)
+        return _filter_acceptance_evidence_for_actor(actor, ev) if ev else None
 
     def get_acceptance_failure_details(
         self, actor: ActorContext, evidence_id: str
@@ -871,7 +857,7 @@ class SemanticOpsService:
         """Atomically approve a submitted manifest, enforce non-self-approval, and emit intent."""
         manifest_pre = sqlite_cp.get_manifest(self.cp_conn, release_id)
         contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest_pre.transformation_id)
-        _require_role(actor, set(contract.approval_policy.required_roles), "approve_manifest")
+        _require_role(actor, contract.approval_policy.required_roles, "approve_manifest")
 
         # Read data-plane publication & current dataset hash before acquiring SQLite write lock.
         current_pub = duckdb_dp.get_current_publication(
@@ -954,23 +940,19 @@ class SemanticOpsService:
                         "Acceptance evidence baseline does not match published release "
                         f"{current_pub.release_id}; new acceptance evaluation required"
                     )
-                if (
-                    contract.evaluation_thresholds.max_slice_regression
-                    or evidence.baseline_evidence_id is not None
-                ):
-                    if evidence.baseline_evidence_id is None:
-                        raise ValidationPolicyError(
-                            "Comparable baseline acceptance evidence required for published "
-                            f"release {current_pub.release_id}; re-evaluate baseline and candidate"
-                        )
-                    baseline_ev = sqlite_cp.get_acceptance_evidence_by_id(
-                        self.cp_conn, evidence.baseline_evidence_id
+                baseline_id = evidence.baseline_evidence_id
+                if baseline_id is None and contract.evaluation_thresholds.max_slice_regression:
+                    raise ValidationPolicyError(
+                        "Comparable baseline acceptance evidence required for published "
+                        f"release {current_pub.release_id}; re-evaluate baseline and candidate"
                     )
+                if baseline_id is not None:
+                    baseline_ev = sqlite_cp.get_acceptance_evidence_by_id(self.cp_conn, baseline_id)
                     if (
                         baseline_ev is None
                         or baseline_ev.release_id != current_pub.release_id
                         or baseline_ev.acceptance_dataset_version
-                        != evidence.acceptance_dataset_version
+                        != contract.acceptance_dataset_version
                         or baseline_ev.acceptance_dataset_hash != current_dataset_hash
                         or baseline_ev.evaluation_impl_version != expected_impl_version
                     ):
@@ -1009,18 +991,7 @@ class SemanticOpsService:
             )
             sqlite_cp.save_authorisation(self.cp_conn, auth)
 
-            exec_intent = ExecutionIntent(
-                intent_id=f"xint_{uuid.uuid4().hex[:12]}",
-                transformation_id=contract.transformation_id,
-                execution_plan_id=plan_id,
-                release_id=release_id,
-                authorisation_id=auth.authorisation_id,
-                idempotency_token=token,
-                status="PENDING",
-                created_by=actor.user_id,
-                created_at=utc_now(),
-            )
-            sqlite_cp.create_execution_intent(self.cp_conn, exec_intent)
+            exec_intent = self._queue_materialisation(actor, plan, auth, token)
             self._audit(
                 transformation_id=contract.transformation_id,
                 event_type="MANIFEST_APPROVED",
@@ -1038,7 +1009,7 @@ class SemanticOpsService:
     ) -> TransformationManifest:
         manifest = sqlite_cp.get_manifest(self.cp_conn, release_id)
         contract = sqlite_cp.get_latest_contract(self.cp_conn, manifest.transformation_id)
-        _require_role(actor, set(contract.approval_policy.required_roles), "reject_manifest")
+        _require_role(actor, contract.approval_policy.required_roles, "reject_manifest")
         return self._close_submission(actor, manifest, ManifestState.REJECTED, reason)
 
     def withdraw_manifest(
@@ -1129,18 +1100,8 @@ class SemanticOpsService:
                 created_at=utc_now(),
             )
             sqlite_cp.save_authorisation(self.cp_conn, retry_auth)
-            intent = ExecutionIntent(
-                intent_id=f"xint_{uuid.uuid4().hex[:12]}",
-                transformation_id=plan.transformation_id,
-                execution_plan_id=plan_id,
-                release_id=plan.release_id,
-                authorisation_id=existing_auth.authorisation_id,
-                idempotency_token=f"ret_{plan_id}_{uuid.uuid4().hex[:10]}"[:64],
-                status="PENDING",
-                created_by=actor.user_id,
-                created_at=utc_now(),
-            )
-            sqlite_cp.create_execution_intent(self.cp_conn, intent)
+            token = f"ret_{plan_id}_{uuid.uuid4().hex[:10]}"[:64]
+            intent = self._queue_materialisation(actor, plan, existing_auth, token)
             self._audit(
                 transformation_id=plan.transformation_id,
                 event_type="MATERIALISATION_RETRY_QUEUED",
@@ -1148,6 +1109,23 @@ class SemanticOpsService:
                 object_id=intent.intent_id,
                 details={"plan_id": plan_id, "reason": reason},
             )
+        return intent
+
+    def _queue_materialisation(
+        self, actor: ActorContext, plan: ExecutionPlan, approval: Authorisation, token: str
+    ) -> ExecutionIntent:
+        """Both initial and retry intents reference the original publication approval."""
+        intent = ExecutionIntent(
+            intent_id=f"xint_{uuid.uuid4().hex[:12]}",
+            transformation_id=plan.transformation_id,
+            execution_plan_id=plan.plan_id,
+            release_id=plan.release_id,
+            authorisation_id=approval.authorisation_id,
+            idempotency_token=token,
+            created_by=actor.user_id,
+            created_at=utc_now(),
+        )
+        sqlite_cp.create_execution_intent(self.cp_conn, intent)
         return intent
 
     def _live_rows(self, manifest: TransformationManifest) -> list[duckdb_dp.SourceRow]:
@@ -1196,6 +1174,7 @@ class SemanticOpsService:
     ) -> ExecutionAttempt:
         """Execute chunked materialisation from durable intent using frozen manifest fields."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
+        faults = faults or FaultInjector()
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
         if worker_id is not None and claim_generation is not None:
             sqlite_cp.assert_execution_intent_ownership(
@@ -1204,7 +1183,7 @@ class SemanticOpsService:
                 worker_id=worker_id,
                 claim_generation=claim_generation,
             )
-            if faults is not None and faults.crash_after_claim:
+            if faults.crash_after_claim:
                 raise SystemExit(f"Simulated hard crash right after claiming {intent.intent_id}")
 
         plan = sqlite_cp.get_execution_plan(self.cp_conn, intent.execution_plan_id)
@@ -1329,16 +1308,11 @@ class SemanticOpsService:
                 try:
                     for p, reserve in zip(chunk, item_reserves_micros, strict=True):
                         uncertain_micros = reserve
-                        res = infer(
-                            str(p.payload.get("text") or ""),
-                            str(p.payload.get("language") or "en"),
-                            resolved.prompt_text,
-                            resolved.inference_config,
-                        )
+                        res = _classify_record(p.payload, resolved, infer)
                         uncertain_micros = 0
                         confirmed_micros += usd_to_micros_ceil(res.cost_usd)
                         outcomes.append(p.outcome(res))
-                    if faults is not None and faults.on_before_write_results is not None:
+                    if faults.on_before_write_results is not None:
                         faults.on_before_write_results(chunk_idx)
                     if worker_id is not None and claim_generation is not None:
                         sqlite_cp.assert_execution_intent_ownership(
@@ -1365,16 +1339,12 @@ class SemanticOpsService:
                     raise
 
                 completed = chunk_idx + 1
-                if faults is not None:
-                    if faults.on_after_chunk is not None:
-                        faults.on_after_chunk(completed)
-                    if (
-                        faults.crash_after_chunks is not None
-                        and completed >= faults.crash_after_chunks
-                    ):
-                        raise SimulatedCrashError(
-                            f"Simulated crash after chunk {completed} during {attempt.attempt_id}"
-                        )
+                if faults.on_after_chunk is not None:
+                    faults.on_after_chunk(completed)
+                if faults.crash_after_chunks is not None and completed >= faults.crash_after_chunks:
+                    raise SimulatedCrashError(
+                        f"Simulated crash after chunk {completed} during {attempt.attempt_id}"
+                    )
 
             duckdb_dp.sweep_erased_results(self.dp_conn)
             live_after = self._live_rows(manifest)
@@ -1602,9 +1572,7 @@ class SemanticOpsService:
             )
         target_pub = target_pubs[-1]
         target_manifest = TransformationManifest.model_validate_json(target_pub.manifest_json)
-        _require_role(
-            actor, set(target_manifest.rollback_policy.allowed_roles), "rollback_to_release"
-        )
+        _require_role(actor, target_manifest.rollback_policy.allowed_roles, "rollback_to_release")
 
         effective_now = now_override or utc_now()
         pub_time = (
@@ -1644,12 +1612,7 @@ class SemanticOpsService:
             guard = begin_production_run(self.dp_conn, resolved)
             outcomes: list[InferenceOutcome] = []
             for item in missing:
-                res = classify_text(
-                    text=str(item.payload.get("text") or ""),
-                    language=str(item.payload.get("language") or "en"),
-                    prompt_text=target_manifest.prompt_text,
-                    config=target_manifest.inference_config,
-                )
+                res = _classify_record(item.payload, resolved)
                 guard.record_spend(res.cost_usd)
                 outcomes.append(item.outcome(res))
             write_results(
@@ -1692,18 +1655,10 @@ class SemanticOpsService:
         """Incremental production entry point using library-owned chunked loop & spend caps."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_production_convergence")
 
-        def _classify(payload: dict[str, Any], release: ResolvedRelease) -> InferenceResult:
-            return classify_text(
-                text=str(payload.get("text") or ""),
-                language=str(payload.get("language") or "en"),
-                prompt_text=release.prompt_text,
-                config=release.inference_config,
-            )
-
         res = run_production_batch(
             self.dp_conn,
             transformation_id=transformation_id,
-            classify_fn=_classify,
+            classify_fn=_classify_record,
         )
         return WriteSummary(
             valid_inserted=res.valid_inserted,

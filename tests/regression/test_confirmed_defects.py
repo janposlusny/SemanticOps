@@ -529,6 +529,7 @@ def test_c_materialisation_overrun_exceeding_budget_records_spend_and_halts(tmp_
 
         # Further attempt on same plan is blocked until new authorisation.
         retry_int = svc.retry_materialisation(ids["carol"], plan_id=p_tight.plan_id, reason="retry")
+        assert retry_int.authorisation_id == intent.authorisation_id
         with pytest.raises(CostBoundViolationError, match="unresolved cost-bound violation"):
             svc.run_materialisation_for_intent(
                 ids["exec"], intent_id=retry_int.intent_id, chunk_size=2

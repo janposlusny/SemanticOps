@@ -86,6 +86,12 @@ def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None
         d2 = svc.create_draft(
             alice,
             transformation_id=contract.transformation_id,
+            prompt_text=INITIAL_PROMPT,
+            inference_config=cfg,
+        )
+        d2 = svc.update_draft(
+            alice,
+            draft_id=d2.draft_id,
             prompt_text=UPDATED_PROMPT,
             inference_config=cfg,
             notes="Third-party complaints -> neutral",

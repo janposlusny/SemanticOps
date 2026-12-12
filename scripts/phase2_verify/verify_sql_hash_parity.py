@@ -22,7 +22,7 @@ def _sql_str_literal(value: str | None) -> str:
     return f"'{escaped}'"
 
 
-def main() -> int:
+def main() -> int:  # noqa: PLR0915
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", required=True)
     parser.add_argument("--warehouse-id", required=True)

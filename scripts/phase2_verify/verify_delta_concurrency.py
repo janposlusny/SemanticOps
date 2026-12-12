@@ -46,7 +46,7 @@ def _short_err(exc: Exception) -> tuple[str, str]:
     return f"CONFLICT: {msg[:140]}", stmt_id
 
 
-def main() -> int:
+def main() -> int:  # noqa: C901, PLR0915
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", required=True)
     parser.add_argument("--warehouse-id", required=True)

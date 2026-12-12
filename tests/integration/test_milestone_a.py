@@ -25,7 +25,7 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None:
+def test_milestone_a_end_to_end_lifecycle_and_invariants(tmp_path: Path) -> None:  # noqa: PLR0915
     root = _repo_root()
     contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
     ids = local_identities()

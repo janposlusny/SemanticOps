@@ -10,9 +10,9 @@ os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
 
-import mlflow  # noqa: E402
+import mlflow
 
-from semanticops.domain.models import EvaluationMetrics  # noqa: E402
+from semanticops.domain.models import EvaluationMetrics
 
 
 def log_evaluation_to_mlflow(

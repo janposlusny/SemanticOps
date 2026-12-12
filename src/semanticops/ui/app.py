@@ -72,7 +72,7 @@ def _get_runtime(data_dir_str: str) -> SharedLocalRuntime:
     return runtime
 
 
-def main() -> None:
+def main() -> None:  # noqa: C901, PLR0912, PLR0915
     st.set_page_config(page_title="SemanticOps", layout="wide")
     st.title("SemanticOps — Governed Semantics Lifecycle")
 

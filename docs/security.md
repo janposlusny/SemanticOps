@@ -8,7 +8,7 @@ access to the checkout or databases can read the sample data.
 
 | Role | Authority |
 | --- | --- |
-| Stakeholder | Edit bounded drafts, evaluate, submit and withdraw. See gate outcomes only. |
+| Stakeholder | Edit bounded drafts, evaluate and submit. See gate outcomes only. |
 | Reviewer | Inspect aggregate evidence, approve or reject, extend budgets, publish and roll back. |
 | Operator | Register contracts, manage execution and recovery, extend budgets, publish and roll back. |
 | Governance | Register contracts, evaluate acceptance and inspect restricted record-level failures. |

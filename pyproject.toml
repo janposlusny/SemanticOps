@@ -42,6 +42,7 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "C90", "PLR0912", "PLR0913", "PLR0915", "ERA", "RUF100"]
+external = ["V107"]  # Vulture field annotations
 mccabe.max-complexity = 12
 pylint.max-args = 8
 pylint.max-branches = 12
@@ -52,6 +53,7 @@ python_version = "3.12"
 strict = true
 warn_unused_configs = true
 mypy_path = "src"
+explicit_package_bases = true
 
 [[tool.mypy.overrides]]
 module = ["duckdb", "duckdb.*", "mlflow", "mlflow.*", "streamlit", "streamlit.*"]
@@ -59,7 +61,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 markers = ["slow: deliberately long integration or property checks"]
 
 [tool.coverage.report]
@@ -85,13 +87,4 @@ layers = [
 [tool.vulture]
 paths = ["src", "tests", "examples"]
 ignore_decorators = ["@rule", "@invariant", "@model_validator"]
-ignore_names = [
-    # Framework callbacks, SQLite configuration and serialized model fields.
-    "teardown", "row_factory", "model_config", "STANDING_PRODUCTION",
-    "acting_principal", "actor_email", "actor_user_id", "attempt_state",
-    "budget_amount_usd", "cost_bound_assumptions", "created_by", "details_json",
-    "event_id", "executed_by", "output_schema_version", "predicted_sentiment",
-    "prompt_version", "snapshot_retention_days", "stale_ownership_lost", "valid_outputs",
-    # External pipeline and service entry points.
-    "can_afford", "read_legacy_outputs", "withdraw_manifest",
-]
+ignore_names = ["teardown", "row_factory", "model_config"]

@@ -161,7 +161,7 @@ class CostLimits(BaseModel):
     bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (
         "estimated_conservative"
     )
-    cost_bound_assumptions: str = (
+    cost_bound_assumptions: str = (  # noqa: V107 - serialized contract field
         "Assumes >=1 UTF-8 byte per input token plus per-request chat/JSON framing overhead "
         "and configured max_tokens, without hidden SDK retries exceeding the chunk limit. "
         "Represents a conservative estimate unless bound_guarantee='verified_provider_bound'. "
@@ -193,7 +193,7 @@ class TransformationContract(BaseModel):
     source_record_id: str = Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_]*$")
     input_fields: list[FieldSpec] = Field(min_length=1)
     deletion_semantics: DeletionSemantics = Field(default_factory=DeletionSemantics)
-    output_schema_version: str
+    output_schema_version: str  # noqa: V107 - serialized contract field
     allowed_models: list[str] = Field(min_length=1)
     inference_param_ranges: InferenceParamRanges
     evaluation_thresholds: EvaluationThresholds
@@ -203,7 +203,7 @@ class TransformationContract(BaseModel):
     production_execution_policy: ProductionExecutionPolicy
     max_result_retries: int = Field(ge=1, default=3)
     non_published_retention_days: int = Field(ge=1)
-    snapshot_retention_days: int = Field(ge=1, default=7)
+    snapshot_retention_days: int = Field(ge=1, default=7)  # noqa: V107 - serialized contract field
     coverage_tolerance: float = Field(ge=0.0, le=1.0, default=0.0)
     acceptance_dataset_version: str = "acc_v1"
     acceptance_rate_limit: AcceptanceRateLimit
@@ -416,7 +416,6 @@ class AuthorisationKind(StrEnum):
     RETRY_MATERIALISATION = "RETRY_MATERIALISATION"
     CONTINUE_AFTER_BUDGET_EXHAUSTION = "CONTINUE_AFTER_BUDGET_EXHAUSTION"
     ROLLBACK = "ROLLBACK"
-    STANDING_PRODUCTION = "STANDING_PRODUCTION"
 
 
 class Authorisation(BaseModel):

@@ -222,7 +222,11 @@ def test_a_atomic_approval_rolls_back_all_constituent_writes(
             for e in sqlite_cp.list_audit_events(svc.cp_conn, contract.transformation_id)
             if e.event_type == "MANIFEST_APPROVED" and e.object_id == manifest.release_id
         ]
-        assert len(approved_audits_after) == 1
+        [event] = approved_audits_after
+        assert event.event_id and event.actor_user_id == ids["bob"].user_id
+        assert event.actor_email == ids["bob"].email
+        assert event.acting_principal != event.actor_user_id
+        assert auth.authorisation_id in event.details_json
         # Repeat call returns exact same auth and intent idempotently.
         auth2, intent2 = svc.approve_manifest(
             ids["bob"],

@@ -505,9 +505,10 @@ def test_invariant8_worst_case_bound_and_expensive_model_protection(tmp_path: Pa
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
 
         # Verify mispriced model exceeding worst-case reservation is caught explicitly.
-        svc.authorise_budget_extension(
+        extension = svc.authorise_budget_extension(
             ids["bob"], plan_id=p2.plan_id, additional_budget_usd=1.0, reason="Extend"
         )
+        assert extension.budget_amount_usd == 1.0
         i3 = svc.retry_materialisation(ids["carol"], plan_id=p2.plan_id, reason="Test guard")
 
         def _overpriced(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
@@ -16,7 +15,6 @@ from semanticops.domain.hashing import estimate_worst_case_record_cost_usd
 from semanticops.domain.models import (
     CostBoundViolationError,
     DeletionSemantics,
-    ExecutionPlan,
     FieldSpec,
     InferenceConfig,
     InferenceOutcome,
@@ -27,7 +25,7 @@ from semanticops.domain.models import (
 )
 from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
 from semanticops.inference.fake import InferenceResult
-from semanticops.persistence import duckdb_dp, sqlite_cp
+from semanticops.persistence import duckdb_dp
 from semanticops.persistence.duckdb_dp import WriteSummary
 
 
@@ -108,15 +106,6 @@ def resolve_published_release(
         raise LookupError(f"No published release found for {transformation_id}")
     manifest = TransformationManifest.model_validate_json(pub.manifest_json)
     return ResolvedRelease.from_manifest(manifest).model_copy(update={"generation": pub.generation})
-
-
-def resolve_plan_release(
-    cp_conn: sqlite3.Connection, execution_plan_id: str
-) -> tuple[ResolvedRelease, ExecutionPlan]:
-    """Resolve exact release and plan for a materialisation attempt."""
-    plan = sqlite_cp.get_execution_plan(cp_conn, execution_plan_id)
-    manifest = sqlite_cp.get_manifest(cp_conn, plan.release_id)
-    return ResolvedRelease.from_manifest(manifest), plan
 
 
 def pending_records_from_view(
@@ -324,18 +313,3 @@ def run_chunks(  # noqa: PLR0913
         recorded_spend_usd=micros_to_usd(spent),
         stopped_by_cap=stopped,
     )
-
-
-__all__ = [
-    "PendingRecord",
-    "ProductionBatchResult",
-    "ResolvedRelease",
-    "WriteSummary",
-    "pending_records_from_view",
-    "resolve_plan_release",
-    "resolve_published_release",
-    "run_chunks",
-    "run_production_batch",
-    "run_production_records",
-    "write_results",
-]

@@ -149,3 +149,41 @@ def test_dp_contract_conditional_publication_and_idempotency(tmp_path: Path) -> 
     found1 = duckdb_dp.lookup_publication_by_id(dp, "pub_dp_1")
     assert found1 is not None and found1.generation == 1
     dp.close()
+
+
+def test_dp_contract_production_overrun_records_actual_spend(tmp_path: Path) -> None:
+    dp = duckdb_dp.connect_dp(tmp_path / "dp.duckdb")
+    duckdb_dp.init_dp_schema(dp)
+    duckdb_dp.create_production_run(
+        dp,
+        run_id="prod_overrun",
+        transformation_id="customer_sentiment",
+        release_id="rel_1",
+        spend_date="2026-12-12",
+    )
+    assert duckdb_dp.reserve_production_chunk_budget(
+        dp,
+        run_id="prod_overrun",
+        transformation_id="customer_sentiment",
+        spend_date="2026-12-12",
+        chunk_reserve_usd=0.01,
+        max_cost_per_run=1.0,
+        max_daily_cost=1.0,
+    )
+    with pytest.raises(ValueError, match="exceeded worst-case reservation"):
+        duckdb_dp.settle_production_chunk_budget(
+            dp,
+            run_id="prod_overrun",
+            released_reserve_usd=0.01,
+            actual_chunk_spend_usd=0.05,
+        )
+    duckdb_dp.finish_production_run(dp, run_id="prod_overrun", status="FAILED")
+    row = dp.execute(
+        "SELECT recorded_spend_usd, reserved_budget_usd, status FROM production_runs "
+        "WHERE run_id = 'prod_overrun'"
+    ).fetchone()
+    assert row is not None
+    assert float(row[0]) == pytest.approx(0.05)
+    assert float(row[1]) == pytest.approx(0.0)
+    assert row[2] == "FAILED"
+    dp.close()

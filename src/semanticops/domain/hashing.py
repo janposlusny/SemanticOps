@@ -94,6 +94,37 @@ def duckdb_revision_sql(input_fields: Sequence[FieldSpec], table_alias: str = "s
     return f"sha256({concat_expr})"
 
 
+def databricks_revision_sql(input_fields: Sequence[FieldSpec], table_alias: str = "src") -> str:
+    """Generate Databricks SQL expression matching compute_input_revision byte-for-byte.
+
+    Uses Databricks SQL octet_length(STRING) (UTF-8 byte length) and sha2(..., 256).
+    """
+    segments: list[str] = ["'v1|'"]
+    for spec in input_fields:
+        col = f"{table_alias}.{spec.name}"
+        if spec.type == "string":
+            expr = f"CAST({col} AS STRING)"
+        elif spec.type == "int":
+            expr = f"CAST({col} AS STRING)"
+        elif spec.type == "bool":
+            expr = f"CASE WHEN {col} THEN 'true' ELSE 'false' END"
+        elif spec.type == "timestamp":
+            expr = (
+                f"CASE WHEN typeof({col}) = 'timestamp_ntz' "
+                f"THEN date_format({col}, \"yyyy-MM-dd'T'HH:mm:ss'Z'\") "
+                f"ELSE date_format(convert_timezone('UTC', {col}), \"yyyy-MM-dd'T'HH:mm:ss'Z'\") "
+                f"END"
+            )
+        else:
+            raise ValueError(f"Unsupported field type: {spec.type}")
+
+        segments.append(
+            f"CASE WHEN {col} IS NULL THEN 'N;' "
+            f"ELSE concat('V', octet_length({expr}), ':', {expr}, ';') END"
+        )
+    return f"sha2(concat({', '.join(segments)}), 256)"
+
+
 def duckdb_deletion_where_sql(
     deletion_semantics: DeletionSemantics, table_alias: str = "src"
 ) -> str:

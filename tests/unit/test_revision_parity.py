@@ -11,6 +11,7 @@ import duckdb
 from semanticops.domain.hashing import (
     build_duckdb_current_results_view_sql,
     compute_input_revision,
+    databricks_revision_sql,
     duckdb_revision_sql,
 )
 from semanticops.domain.models import (
@@ -202,3 +203,20 @@ def test_generated_view_deletion_modes_and_failed_status(tmp_path: Path) -> None
         ("c2", "FAILED", "SCHEMA_VIOLATION"),
     ]
     dp.close()
+
+
+def test_databricks_revision_sql_generation() -> None:
+    fields = [
+        FieldSpec(name="language", type="string"),
+        FieldSpec(name="retries", type="int"),
+        FieldSpec(name="vip", type="bool"),
+        FieldSpec(name="created_at", type="timestamp"),
+    ]
+    expr = databricks_revision_sql(fields, table_alias="s")
+    assert expr.startswith("sha2(concat('v1|', ")
+    assert expr.endswith("), 256)")
+    assert "octet_length(CAST(s.language AS STRING))" in expr
+    assert "octet_length(CAST(s.retries AS STRING))" in expr
+    assert "CASE WHEN s.vip THEN 'true' ELSE 'false' END" in expr
+    assert "convert_timezone('UTC', s.created_at)" in expr
+    assert "typeof(s.created_at) = 'timestamp_ntz'" in expr

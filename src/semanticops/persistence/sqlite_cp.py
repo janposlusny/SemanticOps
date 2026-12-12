@@ -1043,12 +1043,11 @@ def settle_chunk_budget(
     released_reserve_usd: float,
     actual_chunk_spend_usd: float,
 ) -> None:
-    """Release chunk reservation and add actual chunk spend atomically."""
-    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
-        raise ValidationPolicyError(
-            f"Actual chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
-            f"worst-case reservation ${released_reserve_usd:.6f}"
-        )
+    """Release chunk reservation and add actual chunk spend atomically.
+
+    Records actual spend and clears the chunk reservation even if actual spend
+    exceeds the reservation, then raises ValidationPolicyError to halt execution.
+    """
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(
@@ -1064,6 +1063,11 @@ def settle_chunk_budget(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
+        raise ValidationPolicyError(
+            f"Actual chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
+            f"worst-case reservation ${released_reserve_usd:.6f}"
+        )
 
 
 def get_plan_budget_summary(

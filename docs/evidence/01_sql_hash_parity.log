@@ -1,0 +1,17 @@
+[2026-12-12T01:20:44.087896+00:00] Starting Databricks SQL v1 hash parity check
+Target schema: workspace.semanticops_phase2_verify
+Created workspace.semanticops_phase2_verify.hash_parity_vectors (statement_id=01f1f5ca-44ec-141e-934d-1bd27cc9a985)
+Using shipping semanticops.domain.hashing.databricks_revision_sql:
+sha2(concat('v1|', CASE WHEN src.language IS NULL THEN 'N;' ELSE concat('V', octet_length(CAST(src.language AS STRING)), ':', CAST(src.language AS STRING), ';') END, CASE WHEN src.text IS NULL THEN 'N;' ELSE concat('V', octet_length(CAST(src.text AS STRING)), ':', CAST(src.text AS STRING), ';') END, CASE WHEN src.retries IS NULL THEN 'N;' ELSE concat('V', octet_length(CAST(src.retries AS STRING)), ':', CAST(src.retries AS STRING), ';') END, CASE WHEN src.vip IS NULL THEN 'N;' ELSE concat('V', octet_length(CASE WHEN src.vip THEN 'true' ELSE 'false' END), ':', CASE WHEN src.vip THEN 'true' ELSE 'false' END, ';') END, CASE WHEN src.created_at IS NULL THEN 'N;' ELSE concat('V', octet_length(CASE WHEN typeof(src.created_at) = 'timestamp_ntz' THEN date_format(src.created_at, "yyyy-MM-dd'T'HH:mm:ss'Z'") ELSE date_format(convert_timezone('UTC', src.created_at), "yyyy-MM-dd'T'HH:mm:ss'Z'") END), ':', CASE WHEN typeof(src.created_at) = 'timestamp_ntz' THEN date_format(src.created_at, "yyyy-MM-dd'T'HH:mm:ss'Z'") ELSE date_format(convert_timezone('UTC', src.created_at), "yyyy-MM-dd'T'HH:mm:ss'Z'") END, ';') END), 256)
+Query [UTC] set_tz_stmt=01f1f5ca-4cba-1f5a-98e3-e19bb2a6cbf2 select_stmt=01f1f5ca-4d32-1204-af84-decd5aa24d16
+[UTC] czech_diacritics: match=True hash=bd9e076e47be290572dc689bc8261623ddfb2f0db1804cace59812fe75ba3c04
+[UTC] null_and_empty: match=True hash=decc4865efc9182ef98fcea80b35f7e310f0db7382c7063f320f73791d608639
+[UTC] delimiters_quotes_newlines_emoji: match=True hash=cb8aa3ac293a2bf01aec42d646f3c9b537805588db9226cd484d77c4036b3548
+Query [Europe/Prague] set_tz_stmt=01f1f5ca-4e5c-1d96-8a9a-ceebefa95697 select_stmt=01f1f5ca-4ed4-1fe9-b5a5-3565b93ba151
+[Europe/Prague] czech_diacritics: match=True hash=bd9e076e47be290572dc689bc8261623ddfb2f0db1804cace59812fe75ba3c04
+[Europe/Prague] null_and_empty: match=True hash=decc4865efc9182ef98fcea80b35f7e310f0db7382c7063f320f73791d608639
+[Europe/Prague] delimiters_quotes_newlines_emoji: match=True hash=cb8aa3ac293a2bf01aec42d646f3c9b537805588db9226cd484d77c4036b3548
+Created workspace.semanticops_phase2_verify.hash_parity_tz_vectors (statement_id=01f1f5ca-4faa-1f40-9ed1-b85bed0d9865)
+[UTC] TIMESTAMP_NTZ ntz1: match=True hash=005c7513271b4999bab3a3ac810410c5a25c10b01cef28dd06c5cc2cd57dbc2a (set_tz_stmt=01f1f5ca-5241-19c8-a164-950d7e1313d4 select_stmt=01f1f5ca-52af-1801-9af6-40d1095e953e)
+[Europe/Prague] TIMESTAMP_NTZ ntz1: match=True hash=005c7513271b4999bab3a3ac810410c5a25c10b01cef28dd06c5cc2cd57dbc2a (set_tz_stmt=01f1f5ca-5344-18f6-b90d-70c72530e5e5 select_stmt=01f1f5ca-53de-1683-b83d-0f2cd33085c7)
+[2026-12-12T01:21:17.103964+00:00] ALL DATABRICKS SQL HASH PARITY CHECKS PASSED (8/8).

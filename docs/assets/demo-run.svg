@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="SemanticOps CLI demo terminal output">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1117" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <style>
+      .term-text {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+        font-size: 13.5px;
+      }
+      .title-text {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 12.5px;
+        font-weight: 500;
+        fill: #8B949E;
+      }
+      @keyframes stepShow {
+        0%, 100% { opacity: 0; transform: translateY(4px); }
+      }
+      @keyframes l0  { 0%, 2%  { opacity: 0; } 3%, 96%  { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l1  { 0%, 8%  { opacity: 0; } 10%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l2  { 0%, 14% { opacity: 0; } 16%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l3  { 0%, 20% { opacity: 0; } 22%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l4  { 0%, 26% { opacity: 0; } 28%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l5  { 0%, 33% { opacity: 0; } 35%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l6  { 0%, 40% { opacity: 0; } 42%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l7  { 0%, 47% { opacity: 0; } 49%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l8  { 0%, 54% { opacity: 0; } 56%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l9  { 0%, 60% { opacity: 0; } 62%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l10 { 0%, 66% { opacity: 0; } 68%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes l11 { 0%, 72% { opacity: 0; } 74%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+
+      .r0  { animation: l0  18s infinite; }
+      .r1  { animation: l1  18s infinite; }
+      .r2  { animation: l2  18s infinite; }
+      .r3  { animation: l3  18s infinite; }
+      .r4  { animation: l4  18s infinite; }
+      .r5  { animation: l5  18s infinite; }
+      .r6  { animation: l6  18s infinite; }
+      .r7  { animation: l7  18s infinite; }
+      .r8  { animation: l8  18s infinite; }
+      .r9  { animation: l9  18s infinite; }
+      .r10 { animation: l10 18s infinite; }
+      .r11 { animation: l11 18s infinite; }
+      .cursor { animation: blink 1s step-end infinite; }
+    </style>
+  </defs>
+
+  <!-- Terminal Frame -->
+  <rect x="2" y="2" width="876" height="426" rx="12" fill="url(#bgGrad)" stroke="#30363D" stroke-width="1.5" />
+
+  <!-- macOS Title Bar -->
+  <path d="M 2 14 Q 2 2 14 2 L 866 2 Q 878 2 878 14 L 878 40 L 2 40 Z" fill="#161B22" />
+  <line x1="2" y1="40" x2="878" y2="40" stroke="#30363D" stroke-width="1" />
+  <circle cx="24" cy="21" r="6" fill="#FF5F56" />
+  <circle cx="44" cy="21" r="6" fill="#FFBD2E" />
+  <circle cx="64" cy="21" r="6" fill="#27C93F" />
+  <text x="440" y="25" text-anchor="middle" class="title-text">semanticops — uv run semanticops demo</text>
+
+  <!-- Prompt line -->
+  <g class="term-text r0">
+    <text x="24" y="72" fill="#3FB950" font-weight="700">$</text>
+    <text x="40" y="72" fill="#E6EDF3" font-weight="600">uv run semanticops demo</text>
+  </g>
+
+  <!-- Step lines -->
+  <text x="24" y="106" class="term-text r1" fill="#8B949E">
+    <tspan fill="#79C0FF">[Step 1]</tspan> Seeded 20 Czech/English conversations (source_version=1).
+  </text>
+
+  <text x="24" y="134" class="term-text r2" fill="#C9D1D9">
+    <tspan fill="#79C0FF">[Step 2]</tspan> Published generation 1 (release=bbb1607b2c13860d, records=20).
+  </text>
+
+  <text x="24" y="162" class="term-text r3" fill="#C9D1D9">
+    <tspan fill="#79C0FF">[Step 3]</tspan> Draft evaluated: exploration acc=100.00%, validation acc=100.00%, macro_f1=100.00%.
+  </text>
+
+  <text x="24" y="190" class="term-text r4" fill="#C9D1D9">
+    <tspan fill="#79C0FF">[Step 4]</tspan> Submitted manifest <tspan fill="#D2A8FF">830ec9d6c943d898</tspan>; acceptance <tspan fill="#3FB950">gate_passed=True</tspan> (acc=100.00%).
+  </text>
+
+  <text x="24" y="218" class="term-text r5" fill="#FFA198">
+    <tspan fill="#FF7B72" font-weight="600">[Step 5a]</tspan> Self-approval refused as expected: Self-approval forbidden by contract
+  </text>
+
+  <text x="24" y="246" class="term-text r6" fill="#7EE787">
+    <tspan fill="#3FB950" font-weight="600">[Step 5b]</tspan> Reviewer bob@company.example approved release 830ec9d6c943d898
+  </text>
+
+  <text x="24" y="274" class="term-text r7" fill="#C9D1D9">
+    <tspan fill="#79C0FF">[Step 6]</tspan> Materialisation <tspan fill="#3FB950" font-weight="600">SUCCEEDED</tspan> (snapshot=source_version:1, spend=$0.01461).
+  </text>
+
+  <text x="24" y="302" class="term-text r8" fill="#C9D1D9">
+    <tspan fill="#79C0FF">[Step 7]</tspan> Published <tspan fill="#3FB950" font-weight="700">generation 2</tspan> (release=830ec9d6c943d898, publication_id=pub_251d604c074f).
+  </text>
+
+  <text x="24" y="330" class="term-text r9" fill="#E6EDF3">
+    <tspan fill="#79C0FF">[Step 8]</tspan> v_customer_sentiment_current_results: 20 rows, <tspan fill="#56D4DD" font-weight="600">5 changed</tspan>:
+  </text>
+
+  <text x="38" y="356" class="term-text r10" fill="#8B949E">
+    conv_001 (cs)..conv_005 (cs): <tspan fill="#FF7B72">negative</tspan> &#8594; <tspan fill="#3FB950" font-weight="600">neutral</tspan>
+  </text>
+
+  <g class="term-text r11">
+    <text x="24" y="394" fill="#3FB950" font-weight="700">&#10003; All executable invariants verified after every step.</text>
+    <rect x="470" y="381" width="8" height="15" fill="#3FB950" class="cursor" />
+  </g>
+</svg>

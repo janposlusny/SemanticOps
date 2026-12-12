@@ -449,12 +449,11 @@ def settle_production_chunk_budget(
     released_reserve_usd: float,
     actual_chunk_spend_usd: float,
 ) -> None:
-    """Release chunk reservation and add actual spend to production_runs."""
-    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
-        raise ValueError(
-            f"Actual production chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
-            f"worst-case reservation ${released_reserve_usd:.6f}"
-        )
+    """Release chunk reservation and add actual spend to production_runs.
+
+    Always commits actual spend before raising ValueError on reservation overrun
+    so the daily spend ledger never undercounts incurred cost.
+    """
     conn.execute("BEGIN TRANSACTION")
     try:
         conn.execute(
@@ -470,6 +469,11 @@ def settle_production_chunk_budget(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+    if actual_chunk_spend_usd > released_reserve_usd + 1e-9:
+        raise ValueError(
+            f"Actual production chunk spend ${actual_chunk_spend_usd:.6f} exceeded "
+            f"worst-case reservation ${released_reserve_usd:.6f}"
+        )
 
 
 def finish_production_run(

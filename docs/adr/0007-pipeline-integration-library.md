@@ -31,7 +31,8 @@ Phase 0 must design the integration library and estimate the onboarding diff siz
 Because incremental production runs under a standing production execution policy (without per-run human approval), a burst of source corrections could otherwise trigger unbounded inference spend. The Transformation Contract therefore defines `production_execution_policy`:
 
 - `max_cost_per_run` and `max_daily_cost` (or `max_records_per_run`).
-- `records_missing_results` / production runner helper enforces this cap before invoking inference, processing up to the cap deterministically and leaving remaining records `PENDING` for the next scheduled run (emitting a warning/audit event when capped).
+- `run_production_batch` enforces this cap atomically before invoking inference, processing chunk-by-chunk up to the cap deterministically and leaving remaining records `PENDING` for the next scheduled run (emitting a warning/audit event when capped).
+- **Phase 2 Delta requirement (`production_runs`):** The DuckDB implementation checks run and daily spend inside a single SQL transaction, whereas separate `SELECT SUM(...)` + `UPDATE` statements on Delta under default isolation would let concurrent production runs updating *different* `run_id` rows both pass the cap check. Therefore, the Phase 2 Databricks Delta adapter **MUST** configure `production_runs` with `'delta.isolationLevel' = 'Serializable'` and `'delta.enableDeletionVectors' = 'false'` and execute reservations via the **verified single-statement conditional `MERGE` pattern** (updating/inserting the `run_id` row only when `COALESCE(SUM(reserved_budget_usd + recorded_spend_usd), 0.0) + chunk_reserve_usd <= max_daily_cost` and within `max_cost_per_run`), as exercised in [verify_delta_concurrency.py](../../scripts/phase2_verify/verify_delta_concurrency.py).
 
 ### Measured Onboarding Diff Footprint (Milestone A)
 
@@ -52,6 +53,7 @@ Integrating `examples/onboarding/before_pipeline.py` -> `examples/onboarding/aft
 ## Consequences & Risks
 
 - **Positive:** Reviewable onboarding diff (`+21` / `-49` measured lines across the full file, documented in [docs/onboarding.md](../onboarding.md)) + one-time consumer cutover to `v_<transformation_id>_current_results`; identical transformation code paths for production and materialisation.
+- **Worst-case budget bound assumptions, overrun handling & Phase 2 calibration:** `estimate_worst_case_record_cost_usd` assumes (1) token count never exceeds UTF-8 byte length (true for standard BPE tokenisers) and (2) `contract.cost_limits.max_cost_per_token_usd` matches or exceeds the endpoint's actual token price. If actual chunk spend ever exceeds its reservation anyway, `settle_chunk_budget` / `settle_production_chunk_budget` **commits the actual spend and zeroes the reservation first**, then raises an error to halt execution so ledgers never undercount incurred spend. In Phase 2 live checks on `databricks-meta-llama-3-3-70b-instruct` ([phase-2-verification-report.md](../phase-2-verification-report.md)), actual tokens fell well below the UTF-8 byte + `max_tokens` worst-case bound (~4× conservative), so future Phase 2 adapters may support an optional contract-calibrated headroom multiplier backed by this record-actual-then-halt guard.
 - **Risk:** If an existing transformation uses non-canonical field preprocessing before `classify()`, `pre_processing_version` in the contract/manifest must be bumped when that code changes so `release_id` changes cleanly. Documented in `docs/onboarding.md` during Phase 1.
 
 ## Verification Plan

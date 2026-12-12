@@ -488,6 +488,12 @@ def test_invariant8_worst_case_bound_and_expensive_model_protection(tmp_path: Pa
             svc.run_materialisation_for_intent(
                 ids["exec"], intent_id=i3.intent_id, chunk_size=2, classify_fn=_overpriced
             )
+        # Actual $0.10 spend from the overrun chunk must be recorded and reservation cleared.
+        latest_att = sqlite_cp.get_latest_attempt_for_plan(svc.cp_conn, p2.plan_id)
+        assert latest_att is not None
+        assert latest_att.state == AttemptState.FAILED
+        assert latest_att.reserved_budget_usd == pytest.approx(0.0)
+        assert latest_att.recorded_spend_usd == pytest.approx(0.10)
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
     finally:
         svc.close()

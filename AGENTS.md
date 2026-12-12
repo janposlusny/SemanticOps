@@ -14,5 +14,5 @@
 - Keep source tables unchanged. Compute v1 length-prefixed UTF-8 SHA-256 revisions and apply contract deletion semantics in each transformation view.
 - A change to source table, record ID, input fields or deletion semantics needs a new transformation ID. Use frozen manifest fields for materialisation, view generation and production convergence.
 - Enforce server-side `ActorContext`, prohibit self-approval and isolate stakeholder acceptance results. Keep raw conversation text out of audit events, result failures and MLflow tags.
-- Get explicit approval before adding workspace credentials, paid inference or deployment code. Document architecture changes in a new ADR under `docs/adr/` before implementation.
-- Report local verification, simulations, workspace evidence and untested assumptions separately. Local DuckDB and SQLite checks cannot establish Delta or Lakebase behaviour.
+- Get explicit approval before adding workspace credentials, paid inference or deployment code. Document architecture changes as a dated entry in [DECISIONS.md](DECISIONS.md) before implementation.
+- Update [STATUS.md](STATUS.md) when evidence changes. Report local verification, simulations, workspace evidence and untested assumptions separately. Local DuckDB and SQLite checks cannot establish Delta or Lakebase behaviour.

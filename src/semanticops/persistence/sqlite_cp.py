@@ -665,35 +665,9 @@ def renew_execution_intent_lease(
     now: datetime | None = None,
 ) -> None:
     """Extend active worker lease iff caller holds current claim_generation."""
-    _renew_lease(conn, intent_id, "execution", worker_id, claim_generation, lease_seconds, now)
-
-
-def renew_acceptance_intent_lease(
-    conn: sqlite3.Connection,
-    eval_intent_id: str,
-    *,
-    worker_id: str,
-    claim_generation: int,
-    lease_seconds: float,
-    now: datetime | None = None,
-) -> None:
-    _renew_lease(
-        conn, eval_intent_id, "acceptance", worker_id, claim_generation, lease_seconds, now
-    )
-
-
-def _renew_lease(
-    conn: sqlite3.Connection,
-    intent_id: str,
-    kind: str,
-    worker_id: str,
-    generation: int,
-    seconds: float,
-    now: datetime | None,
-) -> None:
-    expires = (now or utc_now()) + timedelta(seconds=seconds)
+    expires = (now or utc_now()) + timedelta(seconds=lease_seconds)
     cur = conn.execute(
-        sql["renew_lease"], (expires.isoformat(), intent_id, kind, worker_id, generation)
+        sql["renew_lease"], (expires.isoformat(), intent_id, worker_id, claim_generation)
     )
     if cur.rowcount != 1:
         raise StaleOwnershipError(f"Cannot renew lease for {intent_id}: lost ownership")

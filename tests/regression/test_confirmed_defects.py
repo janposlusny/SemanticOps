@@ -747,7 +747,7 @@ def test_b_concurrent_chunk_reservations_and_fixed_point_micros(tmp_path: Path) 
 # ---------------------------------------------------------------------------
 
 
-def test_s_two_tx_submission_runs_outside_db_tx_and_recovers_failures(tmp_path: Path) -> None:
+def test_s_two_tx_submission_runs_outside_db_tx_and_recovers_failures(tmp_path: Path) -> None:  # noqa: PLR0915
     """Verify Tx1 -> external inference (non-tx) -> Tx2 + recovery before/during/after."""
     contract = TransformationContract.from_yaml(ROOT / "contracts" / "customer_sentiment.yaml")
     ids = local_identities()

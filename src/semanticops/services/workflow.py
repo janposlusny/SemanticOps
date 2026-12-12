@@ -837,7 +837,7 @@ class SemanticOpsService:
         _require_role(actor, {Role.GOVERNANCE}, "get_acceptance_failure_details")
         return sqlite_cp.get_acceptance_details_raw(self.cp_conn, evidence_id)
 
-    def approve_manifest(
+    def approve_manifest(  # noqa: C901, PLR0912, PLR0915
         self,
         actor: ActorContext,
         *,
@@ -1152,7 +1152,7 @@ class SemanticOpsService:
             )
         return covered
 
-    def run_materialisation_for_intent(
+    def run_materialisation_for_intent(  # noqa: C901, PLR0915
         self,
         actor: ActorContext,
         *,

@@ -6,3 +6,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+.hypothesis/
+.coverage
+.import_linter_cache/

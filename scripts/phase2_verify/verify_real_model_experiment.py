@@ -103,7 +103,7 @@ def _query_model(
     return output, prompt_tokens, comp_tokens, worst_case_tokens_bound
 
 
-def main() -> int:
+def main() -> int:  # noqa: C901, PLR0915
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", required=True)
     parser.add_argument("--endpoint", default="databricks-meta-llama-3-3-70b-instruct")

@@ -19,12 +19,15 @@ dependencies = [
 [dependency-groups]
 dev = [
     "hypothesis==6.173.2",
+    "import-linter==2.17",
     "mypy==2.4.1",
     "prek==0.6.1",
     "pytest==9.2.0",
+    "pytest-cov==7.1.0",
     "ruff==0.17.7",
     "sqlfluff==4.6.0",
     "types-pyyaml==6.0.12.20261206",
+    "vulture==2.16",
 ]
 
 [project.scripts]
@@ -38,7 +41,11 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "C90", "PLR0912", "PLR0913", "PLR0915", "ERA", "RUF100"]
+mccabe.max-complexity = 12
+pylint.max-args = 8
+pylint.max-branches = 12
+pylint.max-statements = 50
 
 [tool.mypy]
 python_version = "3.12"
@@ -53,3 +60,38 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["slow: deliberately long integration or property checks"]
+
+[tool.coverage.report]
+fail_under = 86
+precision = 2
+include_namespace_packages = true
+
+[tool.importlinter]
+root_package = "semanticops"
+
+[[tool.importlinter.contracts]]
+name = "Keep dependencies pointing inward"
+type = "layers"
+layers = [
+    "semanticops.ui | semanticops.cli",
+    "semanticops.services",
+    "semanticops.pipeline",
+    "semanticops.persistence | semanticops.inference",
+    "semanticops.domain",
+    "semanticops.sql",
+]
+
+[tool.vulture]
+paths = ["src", "tests", "examples"]
+ignore_decorators = ["@rule", "@invariant", "@model_validator"]
+ignore_names = [
+    # Framework callbacks, SQLite configuration and serialized model fields.
+    "teardown", "row_factory", "model_config", "STANDING_PRODUCTION",
+    "acting_principal", "actor_email", "actor_user_id", "attempt_state",
+    "budget_amount_usd", "cost_bound_assumptions", "created_by", "details_json",
+    "event_id", "executed_by", "output_schema_version", "predicted_sentiment",
+    "prompt_version", "snapshot_retention_days", "stale_ownership_lost", "valid_outputs",
+    # External pipeline and service entry points.
+    "can_afford", "read_legacy_outputs", "withdraw_manifest",
+]

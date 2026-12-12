@@ -19,7 +19,6 @@ from semanticops.domain.models import (
     Role,
     StaleOwnershipError,
     StateTransitionError,
-    TransformationManifest,
     local_identities,
 )
 from semanticops.persistence import duckdb_dp, sqlite_cp
@@ -342,8 +341,3 @@ def get_shared_local_runtime(
         )
         _RUNTIMES[key] = runtime
         return runtime
-
-
-def get_latest_manifest_for_view(pub: PublicationRecord) -> TransformationManifest:
-    """Parse frozen manifest from publication record (utility for callers)."""
-    return TransformationManifest.model_validate_json(pub.manifest_json)

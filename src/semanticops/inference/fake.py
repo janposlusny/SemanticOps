@@ -189,7 +189,7 @@ def validate_inference_config(config: InferenceConfig, contract: TransformationC
         )
 
 
-def classify_text(
+def classify_text(  # noqa: C901, PLR0912
     *,
     text: str,
     language: str,

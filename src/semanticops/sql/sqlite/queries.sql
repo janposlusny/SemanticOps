@@ -340,7 +340,7 @@ RETURNING intent_id, claim_generation;
 
 -- name: renew_lease
 UPDATE intents SET lease_expires_at = ?
-WHERE intent_id = ? AND kind = ? AND status IN ('DISPATCHED', 'RUNNING')
+WHERE intent_id = ? AND kind = 'execution' AND status IN ('DISPATCHED', 'RUNNING')
   AND worker_id = ? AND claim_generation = ?;
 
 -- name: update_execution_intent_status

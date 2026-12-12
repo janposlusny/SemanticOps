@@ -348,7 +348,7 @@ def run_production_batch(
         duckdb_dp.finish_production_run(dp_conn, run_id=run_id, status=status)
 
 
-def run_chunks(
+def run_chunks(  # noqa: PLR0913
     dp_conn: duckdb.DuckDBPyConnection,
     release: ResolvedRelease,
     batches: Iterable[Sequence[PendingRecord]],

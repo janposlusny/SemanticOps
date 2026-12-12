@@ -217,7 +217,7 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
         print("✓ All executable invariants verified after every step.")
 
 
-def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
+def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:  # noqa: PLR0915
     """Execute Milestone B failure, reconciliation, mutation, budget, and rollback demo."""
     contract = _reset_demo(data_dir)
     ids = local_identities()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,6 +24,7 @@ from semanticops.domain.models import (
     InferenceConfig,
     InferenceOutcome,
     ProductionExecutionPolicy,
+    StaleOwnershipError,
     TransformationManifest,
     utc_now,
 )
@@ -307,13 +309,6 @@ def run_production_batch(
     )
 
     policy = release.production_execution_policy
-    valid_inserted = 0
-    valid_skipped = 0
-    skipped_erased = 0
-    failures_recorded = 0
-    total_spend_micros = 0
-    stopped_by_cap = False
-    status = "SUCCEEDED"
 
     def reserve_chunk(amount_usd: float) -> bool:
         return duckdb_dp.reserve_production_chunk_budget(
@@ -326,91 +321,117 @@ def run_production_batch(
             max_daily_cost=policy.max_daily_cost,
         )
 
+    def settle_chunk(index: int, reserve: float, confirmed: float, uncertain: float) -> None:
+        duckdb_dp.settle_production_chunk_budget(
+            dp_conn,
+            run_id=run_id,
+            settlement_key=f"prod_chunk_{index}",
+            released_reserve_usd=reserve,
+            actual_chunk_spend_usd=confirmed,
+            uncertain_spend_usd=uncertain,
+        )
+
+    def after_chunk(completed: int) -> None:
+        if on_after_chunk is not None:
+            on_after_chunk(completed)
+        if crash_after_chunks is not None and completed >= crash_after_chunks:
+            raise RuntimeError(f"Simulated crash after production chunk {completed}")
+
+    status = "FAILED"
     try:
-        idx = 0
-        chunk_num = 0
-        while idx < len(pending):
-            chunk = pending[idx : idx + chunk_size]
-            item_reserves_micros = [release.reserve_micros(item.payload) for item in chunk]
-            chunk_reserve = micros_to_usd(sum(item_reserves_micros))
-            reserved = reserve_chunk(chunk_reserve)
-            if not reserved and len(chunk) > 1:
-                # Shrink to single record so partial progress succeeds up to the exact cap.
-                chunk = pending[idx : idx + 1]
-                item_reserves_micros = item_reserves_micros[:1]
-                chunk_reserve = micros_to_usd(item_reserves_micros[0])
-                reserved = reserve_chunk(chunk_reserve)
-            if not reserved:
-                stopped_by_cap = True
-                break
-
-            settlement_key = f"prod_chunk_{chunk_num}"
-            outcomes: list[InferenceOutcome] = []
-            confirmed_chunk_micros = 0
-            in_flight_idx: int | None = None
-            try:
-                for item_i, item in enumerate(chunk):
-                    in_flight_idx = item_i
-                    res = classify_fn(item.payload, release)
-                    in_flight_idx = None
-                    confirmed_chunk_micros += usd_to_micros_ceil(res.cost_usd)
-                    outcomes.append(item.outcome(res))
-
-                summary = write_results(
-                    dp_conn, outcomes, release=release, execution_attempt_id=run_id
-                )
-                duckdb_dp.settle_production_chunk_budget(
-                    dp_conn,
-                    run_id=run_id,
-                    released_reserve_usd=chunk_reserve,
-                    actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
-                    uncertain_spend_usd=0.0,
-                    settlement_key=settlement_key,
-                )
-            except CostBoundViolationError:
-                raise
-            except Exception:
-                uncertain_micros = (
-                    item_reserves_micros[in_flight_idx] if in_flight_idx is not None else 0
-                )
-                try:
-                    duckdb_dp.settle_production_chunk_budget(
-                        dp_conn,
-                        run_id=run_id,
-                        released_reserve_usd=chunk_reserve,
-                        actual_chunk_spend_usd=micros_to_usd(confirmed_chunk_micros),
-                        uncertain_spend_usd=micros_to_usd(uncertain_micros),
-                        settlement_key=settlement_key,
-                    )
-                except CostBoundViolationError:
-                    pass
-                raise
-
-            total_spend_micros += confirmed_chunk_micros
-            valid_inserted += summary.valid_inserted
-            valid_skipped += summary.valid_skipped_existing
-            skipped_erased += summary.skipped_erased
-            failures_recorded += summary.failures_recorded
-            idx += len(chunk)
-            chunk_num += 1
-            if on_after_chunk is not None:
-                on_after_chunk(chunk_num)
-            if crash_after_chunks is not None and chunk_num >= crash_after_chunks:
-                raise RuntimeError(f"Simulated crash after production chunk {chunk_num}")
-    except Exception:
-        status = "FAILED"
-        raise
+        result = run_chunks(
+            dp_conn,
+            release,
+            (pending,),
+            run_id=run_id,
+            chunk_size=chunk_size,
+            classify_fn=classify_fn,
+            reserve=reserve_chunk,
+            settle=settle_chunk,
+            allow_single=True,
+            after_chunk=after_chunk,
+        )
+        status = "SUCCEEDED"
+        return result
     finally:
         duckdb_dp.finish_production_run(dp_conn, run_id=run_id, status=status)
 
+
+def run_chunks(
+    dp_conn: duckdb.DuckDBPyConnection,
+    release: ResolvedRelease,
+    batches: Iterable[Sequence[PendingRecord]],
+    *,
+    run_id: str,
+    chunk_size: int,
+    classify_fn: Callable[[dict[str, Any], ResolvedRelease], InferenceResult],
+    reserve: Callable[[float], bool],
+    settle: Callable[[int, float, float, float], None],
+    allow_single: bool = False,
+    before_write: Callable[[int], None] | None = None,
+    after_chunk: Callable[[int], None] | None = None,
+) -> ProductionBatchResult:
+    """Reserve before inference and settle even when inference or persistence fails."""
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    inserted = skipped = erased = failures = spent = index = 0
+    stopped = False
+    for pending in batches:
+        start = 0
+        while start < len(pending):
+            chunk = pending[start : start + chunk_size]
+            costs = [release.reserve_micros(item.payload) for item in chunk]
+            amount = micros_to_usd(sum(costs))
+            if not reserve(amount):
+                if not allow_single or len(chunk) == 1:
+                    stopped = True
+                    break
+                chunk, costs = chunk[:1], costs[:1]
+                amount = micros_to_usd(costs[0])
+                if not reserve(amount):
+                    stopped = True
+                    break
+
+            outcomes = []
+            confirmed = uncertain = 0
+            try:
+                for item, cost in zip(chunk, costs, strict=True):
+                    uncertain = cost
+                    result = classify_fn(item.payload, release)
+                    uncertain = 0
+                    confirmed += usd_to_micros_ceil(result.cost_usd)
+                    outcomes.append(item.outcome(result))
+                if before_write is not None:
+                    before_write(index)
+                summary = write_results(dp_conn, outcomes, release, execution_attempt_id=run_id)
+                settle(index, amount, micros_to_usd(confirmed), 0.0)
+            except (CostBoundViolationError, StaleOwnershipError):
+                raise
+            except Exception:
+                with suppress(CostBoundViolationError, StaleOwnershipError):
+                    settle(index, amount, micros_to_usd(confirmed), micros_to_usd(uncertain))
+                raise
+
+            spent += confirmed
+            inserted += summary.valid_inserted
+            skipped += summary.valid_skipped_existing
+            erased += summary.skipped_erased
+            failures += summary.failures_recorded
+            start += len(chunk)
+            index += 1
+            if after_chunk is not None:
+                after_chunk(index)
+        if stopped:
+            break
+
     return ProductionBatchResult(
         run_id=run_id,
-        valid_inserted=valid_inserted,
-        valid_skipped_existing=valid_skipped,
-        skipped_erased=skipped_erased,
-        failures_recorded=failures_recorded,
-        recorded_spend_usd=micros_to_usd(total_spend_micros),
-        stopped_by_cap=stopped_by_cap,
+        valid_inserted=inserted,
+        valid_skipped_existing=skipped,
+        skipped_erased=erased,
+        failures_recorded=failures,
+        recorded_spend_usd=micros_to_usd(spent),
+        stopped_by_cap=stopped,
     )
 
 
@@ -427,6 +448,7 @@ __all__ = [
     "records_missing_results",
     "resolve_plan_release",
     "resolve_published_release",
+    "run_chunks",
     "run_production_batch",
     "write_results",
 ]

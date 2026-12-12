@@ -10,7 +10,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from itertools import batched
 from pathlib import Path
 from typing import Any, Literal
 
@@ -72,6 +71,7 @@ from semanticops.pipeline import (
     ResolvedRelease,
     begin_production_run,
     records_missing_results,
+    run_chunks,
     run_production_batch,
     write_results,
 )
@@ -1245,12 +1245,11 @@ class SemanticOpsService:
                     lease_seconds=lease_seconds,
                 )
 
-        def pending_chunks() -> Iterator[tuple[PendingRecord, ...]]:
-            yield from batched(pending_snapshot, chunk_size)
+        def batches() -> Iterator[list[PendingRecord]]:
+            yield pending_snapshot
             # Read live data only after every snapshot chunk has been committed.
             live_rows = self._live_rows(manifest)
-            catchup = records_missing_results(self.dp_conn, live_rows, resolved)
-            yield from batched(catchup, chunk_size)
+            yield records_missing_results(self.dp_conn, live_rows, resolved)
 
         # Start with zero reserved. Each chunk reserves independently.
         ok_init, _ = sqlite_cp.create_attempt_and_reserve_budget(
@@ -1271,80 +1270,68 @@ class SemanticOpsService:
             expected_worker_id=worker_id,
             expected_claim_generation=claim_generation,
         )
+
+        def reserve_chunk(amount: float) -> bool:
+            renew_lease()
+            accepted, remaining = sqlite_cp.reserve_additional_chunk_budget(
+                self.cp_conn,
+                attempt_id=attempt.attempt_id,
+                execution_plan_id=plan.plan_id,
+                chunk_reserve_usd=amount,
+                expected_worker_id=worker_id,
+                expected_claim_generation=claim_generation,
+            )
+            if not accepted:
+                finalize(
+                    state=AttemptState.BUDGET_EXHAUSTED,
+                    error_message=f"Chunk budget ${amount:.6f} exceeds remaining ${remaining:.6f}",
+                )
+                mark_failed()
+            return accepted
+
+        def settle_chunk(index: int, reserve: float, confirmed: float, uncertain: float) -> None:
+            sqlite_cp.settle_chunk_budget(
+                self.cp_conn,
+                attempt_id=attempt.attempt_id,
+                settlement_key=f"mat_chunk_{index}",
+                released_reserve_usd=reserve,
+                actual_chunk_spend_usd=confirmed,
+                uncertain_spend_usd=uncertain,
+                expected_worker_id=worker_id,
+                expected_claim_generation=claim_generation,
+            )
+
+        def before_write(index: int) -> None:
+            if faults.on_before_write_results is not None:
+                faults.on_before_write_results(index)
+            if worker_id is not None and claim_generation is not None:
+                sqlite_cp.assert_execution_intent_ownership(
+                    self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
+                )
+
+        def after_chunk(completed: int) -> None:
+            if faults.on_after_chunk is not None:
+                faults.on_after_chunk(completed)
+            if faults.crash_after_chunks is not None and completed >= faults.crash_after_chunks:
+                raise SimulatedCrashError(
+                    f"Simulated crash after chunk {completed} during {attempt.attempt_id}"
+                )
+
         try:
-            for chunk_idx, chunk in enumerate(pending_chunks()):
-                renew_lease()
-                item_reserves_micros = [resolved.reserve_micros(p.payload) for p in chunk]
-                chunk_reserve = micros_to_usd(sum(item_reserves_micros))
-                reserved_ok, remaining = sqlite_cp.reserve_additional_chunk_budget(
-                    self.cp_conn,
-                    attempt_id=attempt.attempt_id,
-                    execution_plan_id=plan.plan_id,
-                    chunk_reserve_usd=chunk_reserve,
-                    expected_worker_id=worker_id,
-                    expected_claim_generation=claim_generation,
-                )
-                if not reserved_ok:
-                    finalize(
-                        state=AttemptState.BUDGET_EXHAUSTED,
-                        error_message=(
-                            f"Chunk budget ${chunk_reserve:.6f} exceeds remaining ${remaining:.6f}"
-                        ),
-                    )
-                    mark_failed()
-                    return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
-
-                settle = partial(
-                    sqlite_cp.settle_chunk_budget,
-                    self.cp_conn,
-                    attempt_id=attempt.attempt_id,
-                    released_reserve_usd=chunk_reserve,
-                    settlement_key=f"mat_chunk_{chunk_idx}",
-                    expected_worker_id=worker_id,
-                    expected_claim_generation=claim_generation,
-                )
-                outcomes: list[InferenceOutcome] = []
-                confirmed_micros = uncertain_micros = 0
-                try:
-                    for p, reserve in zip(chunk, item_reserves_micros, strict=True):
-                        uncertain_micros = reserve
-                        res = _classify_record(p.payload, resolved, infer)
-                        uncertain_micros = 0
-                        confirmed_micros += usd_to_micros_ceil(res.cost_usd)
-                        outcomes.append(p.outcome(res))
-                    if faults.on_before_write_results is not None:
-                        faults.on_before_write_results(chunk_idx)
-                    if worker_id is not None and claim_generation is not None:
-                        sqlite_cp.assert_execution_intent_ownership(
-                            self.cp_conn,
-                            intent.intent_id,
-                            worker_id=worker_id,
-                            claim_generation=claim_generation,
-                        )
-                    write_results(
-                        self.dp_conn,
-                        outcomes,
-                        release=resolved,
-                        execution_attempt_id=attempt.attempt_id,
-                    )
-                    settle(actual_chunk_spend_usd=micros_to_usd(confirmed_micros))
-                except (StaleOwnershipError, CostBoundViolationError):
-                    raise
-                except Exception:
-                    with suppress(CostBoundViolationError, StaleOwnershipError):
-                        settle(
-                            actual_chunk_spend_usd=micros_to_usd(confirmed_micros),
-                            uncertain_spend_usd=micros_to_usd(uncertain_micros),
-                        )
-                    raise
-
-                completed = chunk_idx + 1
-                if faults.on_after_chunk is not None:
-                    faults.on_after_chunk(completed)
-                if faults.crash_after_chunks is not None and completed >= faults.crash_after_chunks:
-                    raise SimulatedCrashError(
-                        f"Simulated crash after chunk {completed} during {attempt.attempt_id}"
-                    )
+            result = run_chunks(
+                self.dp_conn,
+                resolved,
+                batches(),
+                run_id=attempt.attempt_id,
+                chunk_size=chunk_size,
+                classify_fn=partial(_classify_record, infer=infer),
+                reserve=reserve_chunk,
+                settle=settle_chunk,
+                before_write=before_write,
+                after_chunk=after_chunk,
+            )
+            if result.stopped_by_cap:
+                return sqlite_cp.get_execution_attempt(self.cp_conn, attempt.attempt_id)
 
             duckdb_dp.sweep_erased_results(self.dp_conn)
             live_after = self._live_rows(manifest)

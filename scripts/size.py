@@ -3,7 +3,7 @@
 import ast
 from pathlib import Path
 
-LIMIT = 2636  # Lower with each reduction toward 2,000.
+LIMIT = 2618  # Lower with each reduction toward 2,000.
 count = sum(
     isinstance(node, ast.stmt)
     for path in Path("src").rglob("*.py")

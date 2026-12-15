@@ -11,21 +11,6 @@ CREATE TABLE IF NOT EXISTS chunk_events (
     PRIMARY KEY (owner_id, settlement_key, event_type)
 );
 
--- name: sqlite_legacy
-SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;
-
--- name: duckdb_legacy
-SELECT table_name FROM information_schema.tables WHERE table_name = ?;
-
--- name: copy_legacy
-INSERT INTO chunk_events
-SELECT {owner}, settlement_key, CASE WHEN reconciled THEN 'VERIFIED' ELSE 'SETTLED' END,
-       released_reserve_micros, confirmed_spend_micros, uncertain_spend_micros,
-       cost_bound_violated, settled_at FROM {legacy};
-
--- name: drop_legacy
-DROP TABLE {legacy};
-
 -- name: prior_event
 SELECT event_type, released_reserve_micros, confirmed_spend_micros,
        uncertain_spend_micros, cost_bound_violated

@@ -35,9 +35,11 @@ class WorkerResult:
     release_id: str | None = None
     claim_generation: int | None = None
     attempt_id: str | None = None
+    attempt_state: AttemptState | None = None
     published_generation: int | None = None
     publication_id: str | None = None
     reconciled_existing_publication: bool = False
+    stale_ownership_lost: bool = False
     error_message: str | None = None
 
 
@@ -86,7 +88,7 @@ class ExecutionWorker:
                 expected_claim_generation=claim.claim_generation,
             )
         except StaleOwnershipError as exc:
-            return replace(result, error_message=str(exc))
+            return replace(result, stale_ownership_lost=True, error_message=str(exc))
         if publication is None:
             return result
         return replace(
@@ -144,7 +146,11 @@ class ExecutionWorker:
         existing = committed_publication()
         if existing is not None:
             duckdb_dp.ensure_current_results_view(self.svc.dp_conn, manifest)
-            result = replace(result, attempt_id=existing.execution_attempt_id)
+            result = replace(
+                result,
+                attempt_id=existing.execution_attempt_id,
+                attempt_state=AttemptState.SUCCEEDED,
+            )
             return self._finish_claim(claimed, result, existing, reconciled=True)
 
         try:
@@ -158,9 +164,13 @@ class ExecutionWorker:
                 lease_seconds=self.lease_seconds,
             )
         except Exception as exc:
-            return replace(result, error_message=str(exc))
+            return replace(
+                result,
+                stale_ownership_lost=isinstance(exc, StaleOwnershipError),
+                error_message=str(exc),
+            )
 
-        result = replace(result, attempt_id=attempt.attempt_id)
+        result = replace(result, attempt_id=attempt.attempt_id, attempt_state=attempt.state)
         if attempt.state != AttemptState.SUCCEEDED:
             return replace(result, error_message=attempt.error_message)
 
@@ -172,7 +182,7 @@ class ExecutionWorker:
                 claim_generation=claimed.claim_generation,
             )
         except StaleOwnershipError as exc:
-            return replace(result, error_message=str(exc))
+            return replace(result, stale_ownership_lost=True, error_message=str(exc))
         except (PublicationConflictError, StateTransitionError) as exc:
             existing = committed_publication()
             if existing is None:

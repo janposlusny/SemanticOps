@@ -342,8 +342,11 @@ def test_production_overrun_blocks_further_calls_that_day(svc: SemanticOpsServic
         assert duckdb_dp.get_daily_production_spend_dp(svc.dp_conn, TID, "2026-12-12") == 1
 
 
-def test_materialisation_overrun_requires_new_authorisation(svc: SemanticOpsService) -> None:
-    intent = approved(svc, budget=0.05)
+@pytest.mark.parametrize("budget", [0.05, 2.0])  # The $1 charge must halt even with budget left.
+def test_materialisation_overrun_requires_new_authorisation(
+    svc: SemanticOpsService, budget: float
+) -> None:
+    intent = approved(svc, budget=budget)
     plan = intent.execution_plan_id
     run = partial(svc.run_materialisation_for_intent, ACTORS["exec"], chunk_size=2)
     retry = partial(svc.retry_materialisation, ACTORS["carol"], plan_id=plan, reason="retry")
@@ -556,4 +559,12 @@ def test_concurrent_workers_claim_an_intent_once(tmp_path: Path, svc: SemanticOp
         assert sorted(map(str, pool.map(claim, ["alpha", "beta"]))) == ["None", intent.intent_id]
     claimed = sqlite_cp.get_execution_intent(svc.cp_conn, intent.intent_id)
     assert (claimed.status, claimed.claim_generation) == ("DISPATCHED", 1)
-    assert ExecutionWorker(svc).process_once().claimed is False  # The winner holds the lease.
+    # The winner dies before creating an attempt. Only an expired lease can be reclaimed.
+    assert claimed.lease_expires_at
+    worker = ExecutionWorker(svc)
+    assert not worker.process_once(now=claimed.lease_expires_at - timedelta(seconds=1)).claimed
+    recovered = worker.process_once(now=claimed.lease_expires_at)
+    assert (recovered.intent_id, recovered.claim_generation) == (intent.intent_id, 2)
+    assert recovered.attempt_state == AttemptState.SUCCEEDED and not recovered.stale_ownership_lost
+    assert recovered.published_generation == 1
+    assert sqlite_cp.get_execution_intent(svc.cp_conn, intent.intent_id).status == "COMPLETED"

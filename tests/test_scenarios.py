@@ -103,6 +103,7 @@ def test_cli_demos_onboarding_and_headless_worker(tmp_path: Path) -> None:
             prompt_text=UPDATED_PROMPT,
             inference_config=original.inference_config,
         )
+        assert sqlite_cp.get_draft(svc.cp_conn, original.draft_id).prompt_text == UPDATED_PROMPT
         frozen = sqlite_cp.get_manifest(svc.cp_conn, first.release_id)
         assert frozen.prompt_text == INITIAL_PROMPT
         later = sqlite_cp.get_manifest(svc.cp_conn, second.release_id)
@@ -116,6 +117,7 @@ def test_cli_demos_onboarding_and_headless_worker(tmp_path: Path) -> None:
             if release == first.release_id
         }
         late = [{**row, "conversation_id": f"late_{i}"} for i, row in enumerate(SOURCE[5:7])]
+        late[1]["language"] = None
         svc.seed_source_data(ACTORS["carol"], late)
 
     # The onboarded pipeline fills gaps and changes only third-party complaints.
@@ -125,9 +127,10 @@ def test_cli_demos_onboarding_and_headless_worker(tmp_path: Path) -> None:
         "late_1",
     }
     assert after_pipeline.run_pipeline(dp) == 2
-    current = {
-        r["input_record_id"]: r["sentiment"] for r in after_pipeline.read_published_outputs(dp)
-    }
+    outputs = after_pipeline.read_published_outputs(dp)
+    assert all(r["result_status"] == "READY" for r in outputs)
+    current = {r["input_record_id"]: r["sentiment"] for r in outputs}
+    assert current["late_0"] == current["late_1"] == "positive"
     changed = {key for key, label in old.items() if current[key] != label}
     assert changed == {f"conv_{i:03}" for i in range(1, 6)}
     assert all(old[key] == "negative" and current[key] == "neutral" for key in changed)
@@ -193,6 +196,7 @@ def test_roles_isolation_and_contract_changes(tmp_path: Path) -> None:
             )
 
         alice = ACTORS["alice"]
+        assert svc.get_acceptance_evidence_summary(alice, manifest.release_id) == view
         denied: list[Callable[[], object]] = [
             partial(svc.register_contract, alice, CONTRACT),
             partial(svc.seed_source_data, alice, []),
@@ -292,13 +296,8 @@ def test_approval_rechecks_evidence_against_current_governance(
             approve(evidence_id=view.evidence_id)
         acceptance.write_text(original, encoding="utf-8")
 
-        strict = CONTRACT.evaluation_thresholds.model_copy(update={"min_accuracy": 0.98})
-        register("1.1.0", evaluation_thresholds=strict)
-        with pytest.raises(ValidationPolicyError, match="current contract governance gates"):
-            approve(evidence_id=view.evidence_id)
-
         shutil.copy2(acceptance, datasets / "acceptance_acc_v2.jsonl")
-        register("1.2.0", acceptance_dataset_version="acc_v2")
+        register("1.1.0", acceptance_dataset_version="acc_v2")
         with pytest.raises(ValidationPolicyError, match="Acceptance dataset version mismatch"):
             approve(evidence_id=view.evidence_id)
 
@@ -313,10 +312,18 @@ def test_approval_rechecks_evidence_against_current_governance(
         reference = evaluate(release_id=baseline)
         comparable = evaluate(release_id=manifest.release_id)
         assert comparable.baseline_evidence_id == reference.evidence_id
+
+        # A threshold change reuses the same evidence, including at the exact boundary.
         evaluations = sqlite_cp.list_acceptance_evaluation_intents
-        before = len(evaluations(svc.cp_conn, manifest.release_id))
+        before = evaluations(svc.cp_conn, manifest.release_id)
+        strict = CONTRACT.evaluation_thresholds.model_copy(update={"min_accuracy": 0.98})
+        register("1.2.0", acceptance_dataset_version="acc_v2", evaluation_thresholds=strict)
+        with pytest.raises(ValidationPolicyError, match="current contract governance gates"):
+            approve(evidence_id=comparable.evidence_id)
+        relaxed = strict.model_copy(update={"min_accuracy": comparable.metrics.accuracy})
+        register("1.3.0", acceptance_dataset_version="acc_v2", evaluation_thresholds=relaxed)
         approve(evidence_id=comparable.evidence_id)
-        assert len(evaluations(svc.cp_conn, manifest.release_id)) == before
+        assert evaluations(svc.cp_conn, manifest.release_id) == before
         assert ExecutionWorker(svc).process_once().published_generation == 2
 
 

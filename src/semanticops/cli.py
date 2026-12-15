@@ -39,20 +39,20 @@ _PROMPT = (
 INITIAL_PROMPT = _PROMPT.format(label="negative")
 UPDATED_PROMPT = _PROMPT.format(label="neutral")
 _DEMO_CONFIG = InferenceConfig(model_endpoint="local-rule-classifier-v1")
-_ROOT = Path(__file__).resolve().parents[2]
+DEMO_DATA = Path(__file__).resolve().parent / "demo"
 
 
 def _open_service(data_dir: Path, enable_mlflow: bool) -> SemanticOpsService:
     return SemanticOpsService(
         cp_db_path=data_dir / "control_plane.sqlite",
         dp_db_path=data_dir / "data_plane.duckdb",
-        datasets_dir=_ROOT / "datasets",
+        datasets_dir=DEMO_DATA,
         mlflow_dir=data_dir / "mlruns" if enable_mlflow else None,
     )
 
 
 def _reset_demo(data_dir: Path) -> TransformationContract:
-    contract = TransformationContract.from_yaml(_ROOT / "contracts" / "customer_sentiment.yaml")
+    contract = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml")
     if data_dir.exists():
         shutil.rmtree(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -96,7 +96,7 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
 
     with closing(_open_service(data_dir, enable_mlflow)) as svc:
         svc.register_contract(carol, contract)
-        source_rows = load_source_jsonl(_ROOT / "datasets" / "source_conversations.jsonl")
+        source_rows = load_source_jsonl(DEMO_DATA / "source_conversations.jsonl")
         ver = svc.seed_source_data(carol, source_rows)
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
         print(
@@ -225,7 +225,7 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
 
     with closing(_open_service(data_dir, enable_mlflow)) as svc:
         svc.register_contract(carol, contract)
-        source_rows = load_source_jsonl(_ROOT / "datasets" / "source_conversations.jsonl")
+        source_rows = load_source_jsonl(DEMO_DATA / "source_conversations.jsonl")
         svc.seed_source_data(carol, source_rows)
         pub1 = _publish_baseline(svc, contract, reason="Initial baseline release")
         print(f"[Setup] Published generation {pub1.generation} (release={pub1.release_id}).")

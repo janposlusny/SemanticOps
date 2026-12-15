@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from semanticops.cli import DEMO_DATA
 from semanticops.domain.models import (
     AttemptState,
     Authorisation,
@@ -62,8 +63,7 @@ def _sample_manifest(contract: TransformationContract, release_id: str) -> Trans
 
 
 def test_cp_contract_partial_unique_publication_intents_and_retry(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[2]
-    contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
+    contract = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml")
     cp = sqlite_cp.connect_cp(tmp_path / "cp.sqlite")
     sqlite_cp.init_cp_schema(cp)
 
@@ -108,8 +108,7 @@ def test_cp_contract_partial_unique_publication_intents_and_retry(tmp_path: Path
 
 
 def test_cp_contract_cumulative_budget_reservation_across_attempts(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[2]
-    contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
+    contract = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml")
     cp = sqlite_cp.connect_cp(tmp_path / "cp.sqlite")
     sqlite_cp.init_cp_schema(cp)
 

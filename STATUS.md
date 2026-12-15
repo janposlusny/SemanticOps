@@ -54,7 +54,7 @@ inline inputs without creating or dropping workspace objects.
   rule from negative to neutral left both third-party complaints neutral. Giving the negative rule
   explicit precedence over mixed sentiment changed just those two labels to negative. The other
   two labels held. The fixture expects neutral, so agreement fell from 4/4 to 2/4. The shipped
-  [contract](contracts/customer_sentiment.yaml) still selects the local classifier.
+  [contract](src/semanticops/demo/customer_sentiment.yaml) still selects the local classifier.
 
 ## Open questions
 

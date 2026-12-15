@@ -62,6 +62,14 @@ def _named_rows(
     return cursor.execute(sql, params)
 
 
+def _fetch(conn: sqlite3.Connection, query: str, key: str, what: str) -> sqlite3.Row:
+    """Return the row a lookup by its key must find."""
+    row: sqlite3.Row | None = _named_rows(conn, sql[query], (key,)).fetchone()
+    if row is None:
+        raise KeyError(f"{what} not found: {key}")
+    return row
+
+
 @contextmanager
 def transaction(conn: sqlite3.Connection, *, immediate: bool = False) -> Iterator[None]:
     """Run SQLite operations atomically, joining an active transaction if present."""
@@ -95,9 +103,7 @@ def save_contract(conn: sqlite3.Connection, contract: TransformationContract) ->
 
 
 def get_latest_contract(conn: sqlite3.Connection, transformation_id: str) -> TransformationContract:
-    row = conn.execute(sql["get_latest_contract"], (transformation_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"Unknown transformation contract: {transformation_id}")
+    row = _fetch(conn, "get_latest_contract", transformation_id, "Transformation contract")
     return TransformationContract.model_validate_json(row[0])
 
 
@@ -122,10 +128,7 @@ def _row_to_draft(row: sqlite3.Row) -> Draft:
 
 
 def get_draft(conn: sqlite3.Connection, draft_id: str) -> Draft:
-    row = _named_rows(conn, sql["get_draft"], (draft_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"Draft not found: {draft_id}")
-    return _row_to_draft(row)
+    return _row_to_draft(_fetch(conn, "get_draft", draft_id, "Draft"))
 
 
 def list_drafts(conn: sqlite3.Connection, transformation_id: str) -> list[Draft]:
@@ -170,7 +173,7 @@ def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) 
     )
 
 
-def _hydrate_manifest_row(row: tuple[Any, ...]) -> TransformationManifest:
+def _hydrate_manifest_row(row: sqlite3.Row | tuple[Any, ...]) -> TransformationManifest:
     manifest = TransformationManifest.model_validate_json(row[0])
     return manifest.model_copy(
         update={
@@ -183,10 +186,7 @@ def _hydrate_manifest_row(row: tuple[Any, ...]) -> TransformationManifest:
 
 
 def get_manifest(conn: sqlite3.Connection, release_id: str) -> TransformationManifest:
-    row = conn.execute(sql["get_manifest"], (release_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"Manifest not found: {release_id}")
-    return _hydrate_manifest_row(row)
+    return _hydrate_manifest_row(_fetch(conn, "get_manifest", release_id, "Manifest"))
 
 
 def list_manifests(
@@ -276,9 +276,9 @@ def _row_to_acceptance_intent(row: sqlite3.Row) -> AcceptanceEvaluationIntent:
 def get_acceptance_evaluation_intent(
     conn: sqlite3.Connection, eval_intent_id: str
 ) -> AcceptanceEvaluationIntent:
-    row = _named_rows(conn, sql["get_acceptance_evaluation_intent"], (eval_intent_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"AcceptanceEvaluationIntent not found: {eval_intent_id}")
+    row = _fetch(
+        conn, "get_acceptance_evaluation_intent", eval_intent_id, "AcceptanceEvaluationIntent"
+    )
     return _row_to_acceptance_intent(row)
 
 
@@ -479,10 +479,9 @@ def save_execution_plan(conn: sqlite3.Connection, plan: ExecutionPlan) -> None:
 
 
 def get_execution_plan(conn: sqlite3.Connection, plan_id: str) -> ExecutionPlan:
-    row = _named_rows(conn, sql["get_execution_plan"], (plan_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"ExecutionPlan not found: {plan_id}")
-    return ExecutionPlan.model_validate(dict(row))
+    return ExecutionPlan.model_validate(
+        dict(_fetch(conn, "get_execution_plan", plan_id, "ExecutionPlan"))
+    )
 
 
 def get_plan_for_release(conn: sqlite3.Connection, release_id: str) -> ExecutionPlan | None:
@@ -517,9 +516,7 @@ def create_execution_intent(conn: sqlite3.Connection, intent: ExecutionIntent) -
 
 
 def get_execution_intent(conn: sqlite3.Connection, intent_id: str) -> ExecutionIntent:
-    row = _named_rows(conn, sql["get_execution_intent"], (intent_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"ExecutionIntent not found: {intent_id}")
+    row = _fetch(conn, "get_execution_intent", intent_id, "ExecutionIntent")
     return ExecutionIntent.model_validate(dict(row))
 
 
@@ -670,9 +667,7 @@ def update_execution_intent_status(
 
 def _plan_budget_micros(conn: sqlite3.Connection, execution_plan_id: str) -> tuple[int, int, int]:
     """Return (total_authorised_micros, used_or_reserved_micros, remaining_micros)."""
-    plan_row = conn.execute(sql["plan_budget"], (execution_plan_id,)).fetchone()
-    if plan_row is None:
-        raise KeyError(f"ExecutionPlan not found: {execution_plan_id}")
+    plan_row = _fetch(conn, "plan_budget", execution_plan_id, "ExecutionPlan")
     extra_rows = conn.execute(
         sql["plan_extensions"],
         (execution_plan_id, AuthorisationKind.CONTINUE_AFTER_BUDGET_EXHAUSTION),
@@ -771,9 +766,7 @@ def _attempt_budget_in_tx(
     expected_claim_generation: int | None,
 ) -> tuple[int, int, int]:
     """Read reserved, confirmed and uncertain micros, checking ownership before mutation."""
-    row = conn.execute(sql["attempt_budget_in_tx"], (attempt_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
+    row = _fetch(conn, "attempt_budget_in_tx", attempt_id, "ExecutionAttempt")
     intent_id, state, reserved, confirmed, uncertain = row
     if expected_worker_id is not None or expected_claim_generation is not None:
         _assert_intent_ownership_in_tx(
@@ -904,10 +897,7 @@ def _row_to_attempt(row: sqlite3.Row) -> ExecutionAttempt:
 
 
 def get_execution_attempt(conn: sqlite3.Connection, attempt_id: str) -> ExecutionAttempt:
-    row = _named_rows(conn, sql["get_execution_attempt"], (attempt_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"ExecutionAttempt not found: {attempt_id}")
-    return _row_to_attempt(row)
+    return _row_to_attempt(_fetch(conn, "get_execution_attempt", attempt_id, "ExecutionAttempt"))
 
 
 def get_latest_attempt_for_plan(
@@ -937,9 +927,7 @@ def update_publication_intent_status(
 
 
 def get_publication_intent(conn: sqlite3.Connection, publication_id: str) -> PublicationIntent:
-    row = _named_rows(conn, sql["get_publication_intent"], (publication_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"PublicationIntent not found: {publication_id}")
+    row = _fetch(conn, "get_publication_intent", publication_id, "PublicationIntent")
     return PublicationIntent.model_validate(dict(row))
 
 

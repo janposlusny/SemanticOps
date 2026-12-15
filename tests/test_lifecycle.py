@@ -10,35 +10,27 @@ from unittest.mock import Mock
 import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
 from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
+from semanticops.domain.hashing import compute_input_revision
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
     AcceptanceEvaluationIntent,
+    AttemptState,
     AuthorizationError,
+    ExecutionAttempt,
     InferenceConfig,
     StateTransitionError,
-    TransformationContract,
-    local_identities,
+    ValidationPolicyError,
 )
-from semanticops.inference.fake import classify_text
+from semanticops.inference.fake import InferenceResult, classify_text
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
-from semanticops.services.workflow import (
-    Classifier,
-    SemanticOpsService,
-    load_eval_dataset,
-    load_source_jsonl,
-)
+from semanticops.services.workflow import Classifier, SemanticOpsService, load_eval_dataset
+from tests.support import ACTORS, CONTRACT, REPLY, ROOT, SOURCE, TID, draft, publish
 
-ROOT = Path(__file__).resolve().parents[1]
-CONTRACT = TransformationContract.from_yaml(ROOT / "contracts/customer_sentiment.yaml")
-ACTORS = local_identities()
-CONFIG = InferenceConfig(model_endpoint=CONTRACT.allowed_models[0])
-LIMIT = CONTRACT.acceptance_rate_limit.max_runs
 ACCEPTANCE_SIZE = len(load_eval_dataset(ROOT / "datasets/acceptance.jsonl"))
-REPLY = classify_text(text="Great", language="en", prompt_text=UPDATED_PROMPT, config=CONFIG)
 
 
 class Lifecycle(RuleBasedStateMachine):
@@ -46,15 +38,36 @@ class Lifecycle(RuleBasedStateMachine):
         super().__init__()
         self.folder = TemporaryDirectory()
         self.svc = self.open_service()
-        self.svc.register_contract(ACTORS["carol"], CONTRACT)
-        rows = load_source_jsonl(ROOT / "datasets/source_conversations.jsonl")[:4]
-        self.svc.seed_source_data(ACTORS["carol"], rows)
-        self.live = [row["conversation_id"] for row in rows]
+        self.live = {
+            row["conversation_id"]: compute_input_revision(row, CONTRACT.input_fields)
+            for row in SOURCE[:4]
+        }
+        self.committed: set[tuple[str, str]] = set()
         self.interrupted: AcceptanceEvaluationIntent | None = None
         self.pending: tuple[str, str, str] | None = None
-        self.queued: str | None = None
+        self.queued: tuple[str, str] | None = None
+        self.abandoned: list[ExecutionAttempt] = []
         self.published: list[str] = []
-        self.submissions = 0
+
+    @initialize(
+        previous=st.integers(0, 2),
+        worker=st.sampled_from(["idle", "queued", "crashed"]),
+        limit=st.integers(2, CONTRACT.acceptance_rate_limit.max_runs),
+    )
+    def start(self, previous: int, worker: str, limit: int) -> None:
+        self.limit = limit
+        policy = CONTRACT.acceptance_rate_limit.model_copy(update={"max_runs": limit})
+        self.contract = CONTRACT.model_copy(update={"acceptance_rate_limit": policy})
+        self.svc.register_contract(ACTORS["carol"], self.contract)
+        self.svc.seed_source_data(ACTORS["carol"], SOURCE[:4])
+        for prompt in (INITIAL_PROMPT, UPDATED_PROMPT)[:previous]:
+            self.published.append(publish(self.svc, prompt))
+        self.submissions = previous
+        if worker != "idle" and previous < limit:
+            self.submit(UPDATED_PROMPT, None)
+            self.approve(False)
+            if worker == "crashed":
+                self.crash_during_inference(after=3, size=2)
 
     def open_service(self) -> SemanticOpsService:
         root = Path(self.folder.name)
@@ -70,7 +83,7 @@ class Lifecycle(RuleBasedStateMachine):
         self.folder.cleanup()
 
     @precondition(
-        lambda self: not self.pending and not self.interrupted and self.submissions < LIMIT
+        lambda self: not self.pending and not self.interrupted and self.submissions < self.limit
     )
     @rule(
         prompt=st.sampled_from([INITIAL_PROMPT, UPDATED_PROMPT]),
@@ -78,13 +91,8 @@ class Lifecycle(RuleBasedStateMachine):
     )
     def submit(self, prompt: str, interrupt_after: int | None) -> None:
         # A second candidate may be submitted while the worker still has the first.
-        self.draft_id = self.svc.create_draft(
-            ACTORS["alice"],
-            transformation_id=CONTRACT.transformation_id,
-            prompt_text=f"{prompt}\n# draft {self.submissions}",
-            inference_config=CONFIG,
-        ).draft_id
-        if interrupt_after is None or self.submissions + 1 == LIMIT:
+        self.draft_id = draft(self.svc, f"{prompt}\n# draft {self.submissions}")
+        if interrupt_after is None or self.submissions + 1 == self.limit:
             self._submit_draft()
             return
 
@@ -92,7 +100,7 @@ class Lifecycle(RuleBasedStateMachine):
             self._submit_draft(Mock(side_effect=[REPLY] * interrupt_after + [SystemExit]))
         self.restart()
         cp = self.svc.cp_conn
-        release = sqlite_cp.list_manifests(cp, CONTRACT.transformation_id)[0].release_id
+        release = sqlite_cp.list_manifests(cp, TID)[0].release_id
         [old] = sqlite_cp.list_acceptance_evaluation_intents(cp, release)
         assert old.status == "RUNNING" and old.reserved_budget_usd > 0
         self.interrupted = old
@@ -145,34 +153,87 @@ class Lifecycle(RuleBasedStateMachine):
             return
         review("bob")
         self.pending = None
-        self.queued = release
+        self.queued = release, plan
 
     @precondition(lambda self: self.queued is not None)
-    @rule(size=st.integers(1, 5))
-    def run_worker(self, size: int) -> None:
+    @rule(size=st.integers(1, 5), erase_at=st.one_of(st.none(), st.integers(0, 3)))
+    def run_worker(self, size: int, erase_at: int | None) -> None:
         assert self.queued
-        result = ExecutionWorker(self.svc).process_once(chunk_size=size)
+        pending = self.live.items() - self.committed
+        calls = 0
+        erased = None
+
+        def erase_mid_run(
+            text: str, language: str, prompt_text: str, config: InferenceConfig
+        ) -> InferenceResult:
+            nonlocal calls, erased
+            if calls == erase_at:
+                erased, _ = max(pending)
+                del self.live[erased]
+                duckdb_dp.erase_source_conversation(self.svc.dp_conn, conversation_id=erased)
+            calls += 1
+            return classify_text(
+                text=text, language=language, prompt_text=prompt_text, config=config
+            )
+
+        result = ExecutionWorker(self.svc).process_once(chunk_size=size, classify_fn=erase_mid_run)
         assert result.published_generation == len(self.published) + 1, result
-        self.published.append(self.queued)
+        assert calls == len(pending)  # A retry must not pay twice for a committed revision.
+        if erased is not None:
+            for table in ("results", "result_failures"):
+                ids = self.svc.dp_conn.table(table).project("input_record_id").fetchall()
+                assert (erased,) not in ids, f"{erased} written to {table} after erasure"
+        for old in self.abandoned:
+            attempt = sqlite_cp.get_execution_attempt(self.svc.cp_conn, old.attempt_id)
+            assert attempt.state == AttemptState.FAILED and attempt.reserved_budget_usd == 0
+            assert attempt.recorded_spend_usd == old.recorded_spend_usd
+            assert attempt.uncertain_spend_usd == old.reserved_budget_usd
+        self.abandoned.clear()
+        self.committed.clear()
+        self.published.append(self.queued[0])
         self.queued = None
         if self.pending:
             release, plan, _ = self.pending
             with pytest.raises(StateTransitionError, match="Stale plan"):
                 self.approve(False)
-            if self.submissions < LIMIT:
+            if self.submissions < self.limit:
                 self._submit_draft()
                 assert self.pending[0] == release and self.pending[1] != plan
             else:
                 self.pending = None
 
-    @precondition(lambda self: self.queued is not None and bool(self.live))
-    @rule(after=st.integers(0, 3))
-    def crash_during_inference(self, after: int) -> None:
+    @precondition(lambda self: self.queued is not None and bool(self.live.items() - self.committed))
+    @rule(after=st.integers(0, 3), size=st.integers(1, 4))
+    def crash_during_inference(self, after: int, size: int) -> None:
+        assert self.queued
+        release, plan = self.queued
+        after = min(after, len(self.live.items() - self.committed) - 1)
         worker = ExecutionWorker(self.svc, lease_seconds=0)
         with pytest.raises(SystemExit):
-            replies = [REPLY] * min(after, len(self.live) - 1)
-            worker.process_once(classify_fn=Mock(side_effect=[*replies, SystemExit]))
+            worker.process_once(
+                chunk_size=size, classify_fn=Mock(side_effect=[REPLY] * after + [SystemExit])
+            )
         self.restart()
+        committed = duckdb_dp.get_committed_result_keys(self.svc.dp_conn, TID, release)
+        settled = after // size * size
+        assert len(committed - self.committed) == settled
+        self.committed = committed
+        attempt = sqlite_cp.get_latest_attempt_for_plan(self.svc.cp_conn, plan)
+        assert attempt and attempt.state == AttemptState.RUNNING
+        assert attempt.reserved_budget_usd > 0
+        assert attempt.recorded_spend_usd == pytest.approx(settled * REPLY.cost_usd)
+        self.abandoned.append(attempt)
+
+    @precondition(lambda self: self.submissions >= self.limit and not self.interrupted)
+    @rule()
+    def exceed_rate_limit(self) -> None:
+        before = sqlite_cp.list_manifests(self.svc.cp_conn, TID)
+        extra = draft(self.svc, f"{UPDATED_PROMPT}\n# over the limit")
+        with pytest.raises(ValidationPolicyError, match="Acceptance rate limit"):
+            self.svc.submit_manifest_and_plan(
+                ACTORS["alice"], draft_id=extra, authorised_budget_usd=5
+            )
+        assert sqlite_cp.list_manifests(self.svc.cp_conn, TID) == before
 
     @rule()
     def restart(self) -> None:
@@ -182,17 +243,19 @@ class Lifecycle(RuleBasedStateMachine):
     @precondition(lambda self: bool(self.live))
     @rule(index=st.integers(0, 3), text=st.text(max_size=60))
     def correct(self, index: int, text: str) -> None:
+        record = list(self.live)[index % len(self.live)]
         duckdb_dp.update_source_conversation(
-            self.svc.dp_conn,
-            conversation_id=self.live[index % len(self.live)],
-            language="en",
-            text=text,
+            self.svc.dp_conn, conversation_id=record, language="en", text=text
+        )
+        self.live[record] = compute_input_revision(
+            {"language": "en", "text": text}, CONTRACT.input_fields
         )
 
     @precondition(lambda self: bool(self.live))
     @rule(index=st.integers(0, 3))
     def erase(self, index: int) -> None:
-        record = self.live.pop(index % len(self.live))
+        record = list(self.live)[index % len(self.live)]
+        del self.live[record]
         duckdb_dp.erase_source_conversation(self.svc.dp_conn, conversation_id=record)
 
     @precondition(lambda self: len(self.published) >= 2 and not self.pending and not self.queued)
@@ -201,7 +264,7 @@ class Lifecycle(RuleBasedStateMachine):
         target = self.published[-2]
         self.svc.rollback_to_release(
             ACTORS["bob"],
-            transformation_id=CONTRACT.transformation_id,
+            transformation_id=TID,
             target_release_id=target,
             expected_generation=len(self.published),
             reason="rollback",
@@ -211,7 +274,6 @@ class Lifecycle(RuleBasedStateMachine):
     @precondition(lambda self: bool(self.published and self.live))
     @rule(after=st.integers(0, 3), timeout=st.booleans())
     def crash_during_rollback(self, after: int, timeout: bool) -> None:
-        tid = CONTRACT.transformation_id
         count = min(after, len(self.live) - 1)
         for i in range(count + 1):
             self.correct(i, f"Rollback interruption {len(self.published)}")
@@ -219,7 +281,7 @@ class Lifecycle(RuleBasedStateMachine):
         with pytest.raises(error):
             self.svc.rollback_to_release(
                 ACTORS["bob"],
-                transformation_id=tid,
+                transformation_id=TID,
                 target_release_id=self.published[-2:][0],
                 expected_generation=len(self.published),
                 reason="interrupted rollback",
@@ -238,8 +300,8 @@ class Lifecycle(RuleBasedStateMachine):
 
     @invariant()
     def guarantees_hold(self) -> None:
-        assert_invariants(self.svc.cp_conn, self.svc.dp_conn, CONTRACT)
-        pub = duckdb_dp.get_current_publication(self.svc.dp_conn, CONTRACT.transformation_id)
+        assert_invariants(self.svc.cp_conn, self.svc.dp_conn, self.contract)
+        pub = duckdb_dp.get_current_publication(self.svc.dp_conn, TID)
         if self.published:
             assert pub and pub.generation == len(self.published)
             assert pub.release_id == self.published[-1]
@@ -251,3 +313,15 @@ TestLifecycle = pytest.mark.slow(Lifecycle.TestCase)
 TestLifecycle.settings = settings(
     max_examples=50 if os.getenv("CI") else 8, stateful_step_count=20, deadline=None
 )
+
+
+def test_reclaim_after_committed_chunk() -> None:
+    machine = Lifecycle()
+    try:
+        machine.start(previous=1, worker="crashed", limit=4)
+        machine.submit(INITIAL_PROMPT, None)  # Recovery will make this plan stale.
+        machine.run_worker(size=2, erase_at=0)
+        machine.exceed_rate_limit()
+        machine.guarantees_hold()
+    finally:
+        machine.teardown()

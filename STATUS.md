@@ -1,12 +1,12 @@
 # Verification status
 
-Last reviewed 2026-12-12. [Decisions](DECISIONS.md) describe the design. This page records the evidence.
+Last reviewed 2026-12-16. [Decisions](DECISIONS.md) describe the design. This page records the evidence.
 
 ## Verified locally
 
-Run `scripts/check.sh` from the checkout. The latest local run passed 60 tests, strict mypy, the
-import and size checks, Vulture, prek and both CLI demos. Coverage was 88.6% including the Streamlit
-module. The suite does not drive the UI.
+Run `scripts/check.sh` from the checkout. The latest local run passed 50 tests, strict mypy, the
+import and size checks, Vulture, prek and both CLI demos. Local pytest with the CI profile covered
+88.74% of the package including the Streamlit module. The suite does not drive the UI.
 
 - The [lifecycle machine](tests/test_lifecycle.py) runs single-threaded actions against isolated
   SQLite and DuckDB stores. It checks [SQL invariants](src/semanticops/domain/invariants.py)
@@ -15,6 +15,14 @@ module. The suite does not drive the UI.
 - [Spend properties](tests/regression/test_confirmed_defects.py) compare the ledger with simulated
   provider receipts. A timeout on the fourth rollback call left three calls charged, one uncertain
   and publication unchanged. Separate thread races check approval, reservations and rate limits.
+- Hypothesis varies prior publications, queued work, rate limits, chunk sizes and crash timing.
+  One fixed history replays a crash in the second chunk, erasure on retry and a stale plan.
+  Recovery preserves confirmed spend and charges only the abandoned reserve as uncertain.
+- In isolated copies, focused tests detected all eight faults from the review of #20, injected
+  individually. These covered two worker recovery failures, stakeholder disclosure, lost draft
+  edits, null language, evidence reuse, reservation overruns and rate limits after publication.
+- [Scenarios](tests/test_scenarios.py) cover the CLI and UI worker entry points, role checks,
+  approval against changed governance, publication faults and fencing of a stale worker.
 - The demos exercised review, materialisation, publication, retries, budget exhaustion and recovery
   after a data-plane commit. The classifier is deterministic, the conversations are synthetic,
   the actors are fixtures and DuckDB history simulates source versions.

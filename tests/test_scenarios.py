@@ -53,6 +53,7 @@ from tests.support import (
     SOURCE,
     TID,
     approved,
+    claim,
     draft,
     frozen_publication_status,
     publish,
@@ -334,9 +335,12 @@ def test_publication_faults_reconcile_after_later_publication(tmp_path: Path) ->
     with workspace(tmp_path) as svc:
         baseline = publish(svc, INITIAL_PROMPT)
         intent = approved(svc)
-        attempt = svc.run_materialisation_for_intent(ACTORS["exec"], intent_id=intent.intent_id)
+        owner = claim(svc, intent.intent_id)
+        attempt = svc.run_materialisation_for_intent(
+            ACTORS["exec"], intent_id=intent.intent_id, **owner
+        )
         publish_attempt = partial(
-            svc.publish_attempt, ACTORS["carol"], attempt_id=attempt.attempt_id
+            svc.publish_attempt, ACTORS["carol"], attempt_id=attempt.attempt_id, **owner
         )
         reconcile = partial(svc.reconcile_publication_intent, ACTORS["carol"])
 

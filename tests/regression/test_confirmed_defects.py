@@ -46,6 +46,7 @@ from tests.support import (
     REPLY,
     TID,
     approved,
+    claim,
     draft,
     open_service,
     publish,
@@ -283,7 +284,10 @@ def test_materialisation_timeout_holds_budget_until_verified(charges: list[int])
         plan, cp = intent.execution_plan_id, svc.cp_conn
         with pytest.raises(TimeoutError):
             svc.run_materialisation_for_intent(
-                ACTORS["exec"], intent_id=intent.intent_id, classify_fn=_timeout(charges)
+                ACTORS["exec"],
+                intent_id=intent.intent_id,
+                classify_fn=_timeout(charges),
+                **claim(svc, intent.intent_id),
             )
         attempt = sqlite_cp.get_latest_attempt_for_plan(cp, plan)
         assert attempt and attempt.state == AttemptState.FAILED
@@ -347,7 +351,13 @@ def test_materialisation_overrun_requires_new_authorisation(
 ) -> None:
     intent = approved(svc, budget=budget)
     plan = intent.execution_plan_id
-    run = partial(svc.run_materialisation_for_intent, ACTORS["exec"], chunk_size=2)
+
+    def run(intent_id: str, **kwargs: Any) -> ExecutionAttempt:
+        owner = claim(svc, intent_id)
+        return svc.run_materialisation_for_intent(
+            ACTORS["exec"], intent_id=intent_id, chunk_size=2, **owner, **kwargs
+        )
+
     retry = partial(svc.retry_materialisation, ACTORS["carol"], plan_id=plan, reason="retry")
     with pytest.raises(CostBoundViolationError, match="exceeded worst-case reservation"):
         run(intent_id=intent.intent_id, classify_fn=Mock(return_value=OVERPRICED))

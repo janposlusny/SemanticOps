@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from semanticops.cli import DEMO_DATA, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
@@ -121,3 +121,12 @@ def read_only_history(dp: duckdb.DuckDBPyConnection) -> Iterator[None]:
         yield
     finally:
         dp.execute("DROP VIEW temp.main.publication_history")
+
+
+def claim(svc: SemanticOpsService, intent_id: str) -> dict[str, Any]:
+    """Claim an intent as a worker would, for tests that drive one execution step directly."""
+    claimed = sqlite_cp.claim_next_execution_intent(
+        svc.cp_conn, worker_id="test-worker", intent_id=intent_id
+    )
+    assert claimed is not None
+    return {"worker_id": "test-worker", "claim_generation": claimed.claim_generation}

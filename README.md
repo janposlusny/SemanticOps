@@ -131,9 +131,8 @@ See [architecture decisions](DECISIONS.md), [access controls](docs/security.md) 
 ## Repository map
 
 ```text
-contracts/          engineer-owned transformation contracts (YAML)
-datasets/           synthetic Czech and English conversations and evaluation sets
 src/semanticops/
+  demo/             sample contract, synthetic Czech and English conversations, evaluation sets
   domain/           models, invariants, evaluation, revision hashing
   services/         governed workflow: submit, approve, materialise, publish, rollback
   pipeline/         the small library existing pipelines integrate with

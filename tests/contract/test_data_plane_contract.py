@@ -14,6 +14,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from semanticops.cli import DEMO_DATA
 from semanticops.domain.models import (
     AuthorisationKind,
     DeletionSemantics,
@@ -114,8 +115,7 @@ def test_production_reservations_fit(cap: int, amounts: list[int]) -> None:
 
 
 def test_dp_contract_conditional_publication_and_idempotency(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[2]
-    contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
+    contract = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml")
     dp = duckdb_dp.connect_dp(tmp_path / "dp.duckdb")
     duckdb_dp.init_dp_schema(dp)
     duckdb_dp.ensure_current_results_view(dp, contract)

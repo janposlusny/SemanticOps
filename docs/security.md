@@ -14,8 +14,9 @@ access to the checkout or databases can read the sample data.
 | Governance | Register contracts, evaluate acceptance and inspect restricted record-level failures. |
 | Execution | Evaluate acceptance, materialise, publish and converge production results. |
 
-The [contract](../contracts/customer_sentiment.yaml) forbids approving one's own submission even
-when the submitter has both roles. Stakeholders cannot supply SQL or arbitrary endpoints.
+The [contract](../src/semanticops/demo/customer_sentiment.yaml) forbids approving one's own
+submission even when the submitter has both roles. Stakeholders cannot supply SQL or arbitrary
+endpoints.
 Rate limits constrain repeated probing of the acceptance set. Rotate the dataset and audit
 submissions because even pass/fail outcomes reveal information.
 

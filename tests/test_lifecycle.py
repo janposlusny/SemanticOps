@@ -12,7 +12,7 @@ from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
-from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
+from semanticops.cli import DEMO_DATA, INITIAL_PROMPT, UPDATED_PROMPT
 from semanticops.domain.hashing import compute_input_revision
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
@@ -28,9 +28,9 @@ from semanticops.inference.fake import InferenceResult, classify_text
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
 from semanticops.services.workflow import Classifier, SemanticOpsService, load_eval_dataset
-from tests.support import ACTORS, CONTRACT, REPLY, ROOT, SOURCE, TID, draft, publish
+from tests.support import ACTORS, CONTRACT, REPLY, SOURCE, TID, draft, publish
 
-ACCEPTANCE_SIZE = len(load_eval_dataset(ROOT / "datasets/acceptance.jsonl"))
+ACCEPTANCE_SIZE = len(load_eval_dataset(DEMO_DATA / "acceptance.jsonl"))
 
 
 class Lifecycle(RuleBasedStateMachine):
@@ -74,7 +74,7 @@ class Lifecycle(RuleBasedStateMachine):
         return SemanticOpsService(
             cp_db_path=root / "cp.sqlite",
             dp_db_path=root / "dp.duckdb",
-            datasets_dir=ROOT / "datasets",
+            datasets_dir=DEMO_DATA,
             acceptance_lease_seconds=0,
         )
 

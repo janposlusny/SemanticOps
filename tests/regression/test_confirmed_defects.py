@@ -21,7 +21,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
+from semanticops.cli import DEMO_DATA, INITIAL_PROMPT, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
     AcceptanceRateLimit,
@@ -44,7 +44,6 @@ from tests.support import (
     ACTORS,
     CONTRACT,
     REPLY,
-    ROOT,
     TID,
     approved,
     draft,
@@ -55,7 +54,7 @@ from tests.support import (
 
 OVERPRICED = replace(REPLY, cost_usd=0.50)
 EXAMPLES = 30 if os.getenv("CI") else 5
-ACCEPTANCE_SIZE = len(load_eval_dataset(ROOT / "datasets/acceptance.jsonl"))
+ACCEPTANCE_SIZE = len(load_eval_dataset(DEMO_DATA / "acceptance.jsonl"))
 CHUNK_EVENTS = Path(__file__).with_name("chunk_events.sql").read_text()
 
 

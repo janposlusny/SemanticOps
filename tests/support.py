@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from semanticops.cli import UPDATED_PROMPT
+from semanticops.cli import DEMO_DATA, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
     ExecutionIntent,
@@ -19,20 +19,19 @@ from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
 from semanticops.services.workflow import SemanticOpsService, load_source_jsonl
 
-ROOT = Path(__file__).resolve().parents[1]
-CONTRACT = TransformationContract.from_yaml(ROOT / "contracts/customer_sentiment.yaml")
+CONTRACT = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml")
 TID = CONTRACT.transformation_id
 ACTORS = local_identities()
 CONFIG = InferenceConfig(model_endpoint=CONTRACT.allowed_models[0])
 REPLY = classify_text(text="Great", language="en", prompt_text=UPDATED_PROMPT, config=CONFIG)
-SOURCE = load_source_jsonl(ROOT / "datasets/source_conversations.jsonl")
+SOURCE = load_source_jsonl(DEMO_DATA / "source_conversations.jsonl")
 
 
 def open_service(
     path: Path,
     parent: SemanticOpsService | None = None,
     *,
-    datasets_dir: Path = ROOT / "datasets",
+    datasets_dir: Path = DEMO_DATA,
     mlflow_dir: Path | None = None,
 ) -> SemanticOpsService:
     return SemanticOpsService(
@@ -50,7 +49,7 @@ def workspace(
     path: Path,
     contract: TransformationContract = CONTRACT,
     rows: int = 5,
-    datasets_dir: Path = ROOT / "datasets",
+    datasets_dir: Path = DEMO_DATA,
     mlflow_dir: Path | None = None,
 ) -> Iterator[SemanticOpsService]:
     """Register the contract and seed source rows, then check every invariant on exit."""

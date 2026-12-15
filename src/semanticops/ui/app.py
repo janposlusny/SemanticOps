@@ -34,8 +34,7 @@ DEFAULT_PROMPT = (
 )
 
 
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
+_DEMO_DATA = Path(__file__).resolve().parents[1] / "demo"
 
 
 def _parse_data_dir() -> Path:
@@ -48,24 +47,23 @@ def _parse_data_dir() -> Path:
 @st.cache_resource
 def _get_runtime(data_dir_str: str) -> SharedLocalRuntime:
     """Own single process DuckDB connection + singleton background worker thread."""
-    root = _repo_root()
     data_dir = Path(data_dir_str)
     runtime = get_shared_local_runtime(
         cp_db_path=data_dir / "control_plane.sqlite",
         dp_db_path=data_dir / "data_plane.duckdb",
-        datasets_dir=root / "datasets",
+        datasets_dir=_DEMO_DATA,
         mlflow_dir=data_dir / "mlruns",
     )
     svc = runtime.open_request_service()
     try:
-        contract = TransformationContract.from_yaml(root / "contracts" / "customer_sentiment.yaml")
+        contract = TransformationContract.from_yaml(_DEMO_DATA / "customer_sentiment.yaml")
         ids = local_identities()
         try:
             sqlite_cp.get_latest_contract(svc.cp_conn, contract.transformation_id)
         except KeyError:
             svc.register_contract(ids["carol"], contract)
             svc.seed_source_data(
-                ids["carol"], load_source_jsonl(root / "datasets" / "source_conversations.jsonl")
+                ids["carol"], load_source_jsonl(_DEMO_DATA / "source_conversations.jsonl")
             )
     finally:
         svc.close()

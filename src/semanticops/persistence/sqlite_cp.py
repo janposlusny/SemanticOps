@@ -74,42 +74,12 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = False) -> Iterato
 
 
 def init_cp_schema(conn: sqlite3.Connection) -> None:
-    """Create the control plane and upgrade legacy intents atomically."""
+    """Create the control plane atomically."""
     with transaction(conn, immediate=True):
-        tables = {r[0] for r in conn.execute(sql["list_tables"])}
-        upgrade = "execution_intents" in tables
-        if upgrade:
-            for name in (
-                "execution_intents",
-                "acceptance_evaluation_intents",
-                "publication_intents",
-                "execution_attempts",
-                "chunk_events",
-            ):
-                if name in tables:
-                    conn.execute(sql["rename_legacy"].format(name=name))
-        # executescript would commit halfway through the migration.
+        # executescript would commit after each statement.
         for statement in schema.values():
             conn.execute(statement)
-        if upgrade:
-            _migrate_intents(conn)
         init_ledger(conn)
-        if upgrade:
-            if "chunk_events" in tables:
-                conn.execute(sql["restore_events"])
-                conn.execute(sql["drop_old_events"])
-            conn.execute(sql["drop_old_attempts"])
-            conn.execute(sql["drop_old_executions"])
-
-
-def _migrate_intents(conn: sqlite3.Connection) -> None:
-    """Copy the three previous intent layouts and rebind the attempt foreign key."""
-    conn.execute(sql["copy_executions"])
-    conn.execute(sql["copy_acceptance"])
-    conn.execute(sql["copy_publications"])
-    conn.execute(sql["copy_attempts"])
-    conn.execute(sql["drop_old_acceptance"])
-    conn.execute(sql["drop_old_publications"])
 
 
 def save_contract(conn: sqlite3.Connection, contract: TransformationContract) -> None:

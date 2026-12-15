@@ -18,16 +18,6 @@ def init_ledger(conn: Connection) -> None:
     local = isinstance(conn, sqlite3.Connection)
     reference = "REFERENCES execution_attempts (attempt_id)" if local else ""
     conn.execute(sql["create_ledger"].format(reference=reference))
-    # Old rows already contributed to balances. Import only the last known event.
-    if local:
-        legacy, owner = "attempt_chunk_settlements", "attempt_id"
-        tables = sql["sqlite_legacy"]
-    else:
-        legacy, owner = "production_chunk_settlements", "run_id"
-        tables = sql["duckdb_legacy"]
-    if conn.execute(tables, (legacy,)).fetchone():
-        conn.execute(sql["copy_legacy"].format(owner=owner, legacy=legacy))
-        conn.execute(sql["drop_legacy"].format(legacy=legacy))
 
 
 def record_chunk(

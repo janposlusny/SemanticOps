@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -13,8 +14,9 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
+import duckdb
 import mlflow
 import pytest
 
@@ -52,7 +54,9 @@ from tests.support import (
     TID,
     approved,
     draft,
+    frozen_publication_status,
     publish,
+    read_only_history,
     workspace,
 )
 
@@ -337,14 +341,15 @@ def test_publication_faults_reconcile_after_later_publication(tmp_path: Path) ->
         reconcile = partial(svc.reconcile_publication_intent, ACTORS["carol"])
 
         # A crash before the data-plane commit leaves the generation free for a retry.
-        with patch.object(duckdb_dp, "commit_publication", side_effect=SystemExit):
-            pytest.raises(SystemExit, publish_attempt)
+        with read_only_history(svc.dp_conn), frozen_publication_status(svc.cp_conn):
+            crash = pytest.raises(sqlite3.IntegrityError, publish_attempt)
+        assert isinstance(crash.value.__context__, duckdb.CatalogException)
         [pending] = sqlite_cp.list_pending_publication_intents(svc.cp_conn)
         assert reconcile(publication_id=pending.publication_id).status == "FAILED"
 
         # The retry commits, then crashes before the control plane confirms it.
-        with patch.object(sqlite_cp, "update_publication_intent_status", side_effect=SystemExit):
-            pytest.raises(SystemExit, publish_attempt)
+        with frozen_publication_status(svc.cp_conn):
+            pytest.raises(sqlite3.IntegrityError, publish_attempt)
         committed = duckdb_dp.get_current_publication(svc.dp_conn, TID)
         assert committed and committed.generation == 2
 
@@ -499,9 +504,11 @@ def test_stale_worker_is_fenced_everywhere(tmp_path: Path) -> None:
 def test_worker_reconciles_a_publication_without_repeating_inference(tmp_path: Path) -> None:
     with workspace(tmp_path) as svc:
         intent, start = approved(svc), utc_now()
-        with patch.object(sqlite_cp, "update_publication_intent_status", side_effect=SystemExit):
+        with frozen_publication_status(svc.cp_conn):
             pytest.raises(
-                SystemExit, ExecutionWorker(svc, lease_seconds=30).process_once, now=start
+                sqlite3.IntegrityError,
+                ExecutionWorker(svc, lease_seconds=30).process_once,
+                now=start,
             )
         assert duckdb_dp.get_current_generation(svc.dp_conn, TID) == 1
         attempt = sqlite_cp.get_latest_attempt_for_plan(svc.cp_conn, intent.execution_plan_id)

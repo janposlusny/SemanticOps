@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from semanticops.cli import DEMO_DATA, UPDATED_PROMPT
 from semanticops.domain.invariants import assert_invariants
@@ -18,6 +19,11 @@ from semanticops.inference.fake import classify_text
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
 from semanticops.services.workflow import SemanticOpsService, load_source_jsonl
+
+if TYPE_CHECKING:
+    import sqlite3
+
+    import duckdb
 
 CONTRACT = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml")
 TID = CONTRACT.transformation_id
@@ -91,3 +97,27 @@ def publish(svc: SemanticOpsService, prompt: str = UPDATED_PROMPT, arrivals: int
             svc.dp_conn, conversation_id=f"new_{i}", language="en", text="Great"
         )
     return intent.release_id
+
+
+@contextmanager
+def frozen_publication_status(cp: sqlite3.Connection) -> Iterator[None]:
+    """Leave publication intents as a process that died before updating them would."""
+    cp.execute("""
+        CREATE TEMP TRIGGER frozen_publication_status
+        BEFORE UPDATE OF status ON intents WHEN old.kind = 'publication'
+        BEGIN SELECT RAISE(ABORT, 'injected crash before the status update'); END
+    """)
+    try:
+        yield
+    finally:
+        cp.execute("DROP TRIGGER temp.frozen_publication_status")
+
+
+@contextmanager
+def read_only_history(dp: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    """Shadow publication_history with a view so the real commit fails at its INSERT."""
+    dp.execute("CREATE TEMP VIEW publication_history AS SELECT * FROM dp.main.publication_history")
+    try:
+        yield
+    finally:
+        dp.execute("DROP VIEW temp.main.publication_history")

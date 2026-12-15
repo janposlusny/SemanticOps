@@ -10,6 +10,7 @@ import duckdb
 from hypothesis import example, given
 from hypothesis import strategies as st
 
+from semanticops.cli import DEMO_DATA
 from semanticops.domain.hashing import (
     build_duckdb_current_results_view_sql,
     compute_input_revision,
@@ -180,9 +181,7 @@ def test_generated_view_deletion_modes_and_failed_status(tmp_path: Path) -> None
         "('c2', 'en', 'Bad payload', FALSE), "
         "('c3', 'en', 'Deleted row', TRUE)"
     )
-    contract = TransformationContract.from_yaml(
-        Path(__file__).resolve().parents[2] / "contracts" / "customer_sentiment.yaml"
-    ).model_copy(
+    contract = TransformationContract.from_yaml(DEMO_DATA / "customer_sentiment.yaml").model_copy(
         update={
             "source_table": "soft_src",
             "deletion_semantics": DeletionSemantics(

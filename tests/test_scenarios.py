@@ -20,7 +20,7 @@ import pytest
 
 import semanticops.domain.evaluation as evaluation_domain
 from examples.onboarding import after_pipeline, before_pipeline
-from semanticops.cli import INITIAL_PROMPT, UPDATED_PROMPT
+from semanticops.cli import DEMO_DATA, INITIAL_PROMPT, UPDATED_PROMPT
 from semanticops.cli import main as cli_main
 from semanticops.domain.models import (
     AcceptanceEvidence,
@@ -48,7 +48,6 @@ from tests.support import (
     ACTORS,
     CONTRACT,
     REPLY,
-    ROOT,
     SOURCE,
     TID,
     approved,
@@ -67,7 +66,7 @@ def _open_demo(folder: Path) -> SemanticOpsService:
     return SemanticOpsService(
         cp_db_path=folder / "control_plane.sqlite",
         dp_db_path=folder / "data_plane.duckdb",
-        datasets_dir=ROOT / "datasets",
+        datasets_dir=DEMO_DATA,
     )
 
 
@@ -151,7 +150,7 @@ def test_shared_runtime_executes_each_approval(tmp_path: Path) -> None:
         return get_shared_local_runtime(
             cp_db_path=tmp_path / "cp.sqlite",
             dp_db_path=tmp_path / "dp.duckdb",
-            datasets_dir=ROOT / "datasets",
+            datasets_dir=DEMO_DATA,
             poll_interval=0.05,
             lease_seconds=30.0,
         )
@@ -259,7 +258,7 @@ def test_approval_rechecks_evidence_against_current_governance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     datasets = tmp_path / "datasets"
-    shutil.copytree(ROOT / "datasets", datasets)
+    shutil.copytree(DEMO_DATA, datasets)
     with workspace(tmp_path, rows=20, datasets_dir=datasets) as svc:
         submit = partial(svc.submit_manifest_and_plan, ACTORS["alice"], authorised_budget_usd=5)
         with pytest.raises(ValidationPolicyError, match="not found"):

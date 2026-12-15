@@ -121,17 +121,15 @@ def main() -> int:  # noqa: C901, PLR0915
     w = WorkspaceClient(
         config=Config(profile=args.profile, http_timeout_seconds=60, retry_timeout_seconds=180)
     )
-    root = Path(__file__).resolve().parents[2]
+    demo = Path(__file__).resolve().parents[2] / "src/semanticops/demo"
     acc_rows = [
         json.loads(line)
-        for line in (root / "datasets" / "acceptance.jsonl").read_text("utf-8").splitlines()
+        for line in (demo / "acceptance.jsonl").read_text("utf-8").splitlines()
         if line.strip()
     ]
     src_rows = [
         json.loads(line)
-        for line in (root / "datasets" / "source_conversations.jsonl")
-        .read_text("utf-8")
-        .splitlines()
+        for line in (demo / "source_conversations.jsonl").read_text("utf-8").splitlines()
         if line.strip()
     ]
 

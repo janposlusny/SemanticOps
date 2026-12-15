@@ -201,25 +201,25 @@ def run_production_records(
 
     policy = release.production_execution_policy
 
-    def reserve_chunk(amount_usd: float) -> bool:
+    def reserve_chunk(amount: int) -> bool:
         return duckdb_dp.reserve_production_chunk_budget(
             dp_conn,
             run_id=run_id,
             transformation_id=release.transformation_id,
             spend_date=day,
-            chunk_reserve_usd=amount_usd,
+            chunk_micros=amount,
             max_cost_per_run=policy.max_cost_per_run,
             max_daily_cost=policy.max_daily_cost,
         )
 
-    def settle_chunk(index: int, reserve: float, confirmed: float, uncertain: float) -> None:
+    def settle_chunk(index: int, reserve: int, confirmed: int, uncertain: int) -> None:
         duckdb_dp.settle_production_chunk_budget(
             dp_conn,
             run_id=run_id,
             settlement_key=f"prod_chunk_{index}",
-            released_reserve_usd=reserve,
-            actual_chunk_spend_usd=confirmed,
-            uncertain_spend_usd=uncertain,
+            reserve=reserve,
+            confirmed=confirmed,
+            uncertain=uncertain,
         )
 
     status = "FAILED"
@@ -249,12 +249,15 @@ def run_chunks(  # noqa: PLR0913
     run_id: str,
     chunk_size: int,
     classify_fn: Callable[[dict[str, Any], ResolvedRelease], InferenceResult],
-    reserve: Callable[[float], bool],
-    settle: Callable[[int, float, float, float], None],
+    reserve: Callable[[int], bool],
+    settle: Callable[[int, int, int, int], None],
     allow_single: bool = False,
     check_ownership: Callable[[], None] | None = None,
 ) -> ProductionBatchResult:
-    """Reserve before inference and settle even when inference or persistence fails."""
+    """Reserve before inference and settle even when inference or persistence fails.
+
+    reserve and settle receive integer micro-USD.
+    """
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     inserted = skipped = erased = failures = spent = index = 0
@@ -264,11 +267,11 @@ def run_chunks(  # noqa: PLR0913
         while start < len(pending):
             chunk = pending[start : start + chunk_size]
             costs = [release.reserve_micros(item.payload) for item in chunk]
-            amount = micros_to_usd(sum(costs))
+            amount = sum(costs)
             accepted = reserve(amount)
             if not accepted and allow_single and len(chunk) > 1:
                 chunk, costs = chunk[:1], costs[:1]
-                amount = micros_to_usd(costs[0])
+                amount = costs[0]
                 accepted = reserve(amount)
             if not accepted:
                 stopped = True
@@ -286,12 +289,12 @@ def run_chunks(  # noqa: PLR0913
                 if check_ownership is not None:
                     check_ownership()
                 summary = write_results(dp_conn, outcomes, release, execution_attempt_id=run_id)
-                settle(index, amount, micros_to_usd(confirmed), 0.0)
+                settle(index, amount, confirmed, 0)
             except (CostBoundViolationError, StaleOwnershipError):
                 raise
             except Exception:
                 with suppress(CostBoundViolationError, StaleOwnershipError):
-                    settle(index, amount, micros_to_usd(confirmed), micros_to_usd(uncertain))
+                    settle(index, amount, confirmed, uncertain)
                 raise
 
             spent += confirmed

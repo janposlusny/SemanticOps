@@ -102,7 +102,7 @@ def test_production_reservations_fit(cap: int, amounts: list[int]) -> None:
                 run_id="run",
                 transformation_id="t",
                 spend_date="day",
-                chunk_reserve_usd=amount / 1e6,
+                chunk_micros=amount,
                 max_cost_per_run=cap / 1e6,
                 max_daily_cost=cap / 1e6,
             )
@@ -174,7 +174,7 @@ def test_dp_contract_production_overrun_records_actual_spend(tmp_path: Path) -> 
         run_id="prod_overrun",
         transformation_id="customer_sentiment",
         spend_date="2026-12-12",
-        chunk_reserve_usd=0.01,
+        chunk_micros=10_000,
         max_cost_per_run=1.0,
         max_daily_cost=1.0,
     )
@@ -182,8 +182,8 @@ def test_dp_contract_production_overrun_records_actual_spend(tmp_path: Path) -> 
         duckdb_dp.settle_production_chunk_budget(
             dp,
             run_id="prod_overrun",
-            released_reserve_usd=0.01,
-            actual_chunk_spend_usd=0.05,
+            reserve=10_000,
+            confirmed=50_000,
         )
     duckdb_dp.finish_production_run(dp, run_id="prod_overrun", status="FAILED")
     run_info = duckdb_dp.get_production_run(dp, "prod_overrun")

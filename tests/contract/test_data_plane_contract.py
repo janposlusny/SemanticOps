@@ -6,7 +6,9 @@ in addition to workspace Spark OCC / Serializable integration tests.
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import duckdb
@@ -216,3 +218,60 @@ def test_dp_contract_soft_deleted_rows_are_never_written(tmp_path: Path) -> None
     )
     assert (summary.skipped_erased, summary.valid_inserted) == (1, 0)
     dp.close()
+
+
+def test_dp_contract_mixed_chunk_writes_each_outcome_to_its_own_record() -> None:
+    with duckdb.connect() as dp:
+        duckdb_dp.init_dp_schema(dp)
+        duckdb_dp.seed_source_conversations(
+            dp,
+            [
+                {"conversation_id": f"c{i}", "text": "t", "language": "en", "updated_at": "x"}
+                for i in range(1, 6)
+            ],
+        )
+        duckdb_dp.erase_source_conversation(dp, conversation_id="c3")
+        write = partial(
+            duckdb_dp.write_results_batch,
+            dp,
+            transformation_id="t1",
+            source_table="customer_conversations",
+            source_record_id="conversation_id",
+            deletion_semantics=DeletionSemantics(),
+            release_id="rel_1",
+            execution_attempt_id="att_1",
+        )
+
+        def valid(record: str, label: SentimentLabel) -> InferenceOutcome:
+            output = SentimentOutput(sentiment=label, explanation=record)
+            return InferenceOutcome(
+                input_record_id=record, input_revision=f"r{record}", output=output
+            )
+
+        write(outcomes=[valid("c4", SentimentLabel.NEGATIVE)])
+        summary = write(
+            outcomes=[
+                InferenceOutcome(input_record_id="c1", input_revision="rc1", error_code="E"),
+                InferenceOutcome(input_record_id="c3", input_revision="rc3"),
+                valid("c2", SentimentLabel.POSITIVE),
+                valid("c4", SentimentLabel.POSITIVE),
+                valid("c5", SentimentLabel.NEUTRAL),
+                valid("c5", SentimentLabel.NEGATIVE),
+            ]
+        )
+        assert (
+            summary.valid_inserted,
+            summary.valid_skipped_existing,
+            summary.skipped_erased,
+            summary.failures_recorded,
+        ) == (2, 2, 1, 1)
+        rows = dp.execute(
+            "SELECT input_record_id, input_revision, result_json FROM results ORDER BY 1"
+        ).fetchall()
+        assert [(r, rev, json.loads(out)["sentiment"]) for r, rev, out in rows] == [
+            ("c2", "rc2", "positive"),
+            ("c4", "rc4", "negative"),
+            ("c5", "rc5", "neutral"),
+        ]
+        failures = dp.execute("SELECT input_record_id, last_error_code FROM result_failures")
+        assert failures.fetchall() == [("c1", "E")]

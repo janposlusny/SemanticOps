@@ -446,77 +446,62 @@ def write_results_batch(
     outcomes: Sequence[InferenceOutcome],
     execution_attempt_id: str | None,
 ) -> WriteSummary:
-    """First-valid-write-wins into results with hard & soft deletion erasure guard."""
+    """First valid write wins. Only live records that were never erased are written.
+
+    Every lookup is limited to the chunk's records, so a backfill costs the same per chunk
+    however much history the source holds.
+    """
     now_iso = utc_now().isoformat()
-    erased_ids = {str(r[0]) for r in conn.execute(sql["erased_ids"]).fetchall()}
-    where_sql = duckdb_deletion_where_sql(deletion_semantics, table_alias="src")
-    live_ids = {
-        str(r[0])
-        for r in conn.execute(
-            sql["live_ids"].format(
-                source_record_id=identifier(source_record_id),
-                source_table=identifier(source_table),
-                where_sql=where_sql,
-            )
-        ).fetchall()
-    }
-
-    valid_inserted = 0
-    valid_skipped = 0
-    skipped_erased = 0
-    failures_recorded = 0
-
+    ids = [outcome.input_record_id for outcome in outcomes]
+    writable_sql = sql["writable_ids"].format(
+        source_record_id=identifier(source_record_id),
+        source_table=identifier(source_table),
+        where_sql=duckdb_deletion_where_sql(deletion_semantics, table_alias="src"),
+    )
+    results: list[tuple[str, str, str]] = []
+    failures: list[list[str]] = []
+    skipped = 0  # Valid outputs whose revision already has a result.
     with _transaction(conn):
-        for outcome in outcomes:
-            if outcome.input_record_id in erased_ids or outcome.input_record_id not in live_ids:
-                skipped_erased += 1
-                continue
-
-            if outcome.output is not None:
-                existing = conn.execute(
-                    sql["result_exists"],
+        writable = {str(r[0]) for r in conn.execute(writable_sql, [ids]).fetchall()}
+        done = {
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                sql["existing_results"], [transformation_id, release_id, ids]
+            ).fetchall()
+        }
+        live = [outcome for outcome in outcomes if outcome.input_record_id in writable]
+        for outcome in live:
+            key = (outcome.input_record_id, outcome.input_revision)
+            if outcome.output is None:
+                failures.append(
                     [
                         transformation_id,
-                        outcome.input_record_id,
-                        outcome.input_revision,
-                        release_id,
-                    ],
-                ).fetchone()
-                if existing is not None:
-                    valid_skipped += 1
-                    continue
-                conn.execute(
-                    sql["insert_result"],
-                    [
-                        transformation_id,
-                        outcome.input_record_id,
-                        outcome.input_revision,
-                        release_id,
-                        outcome.output.model_dump_json(),
-                        now_iso,
-                        execution_attempt_id,
-                    ],
-                )
-                valid_inserted += 1
-            else:
-                conn.execute(
-                    sql["record_failure"],
-                    [
-                        transformation_id,
-                        outcome.input_record_id,
-                        outcome.input_revision,
+                        *key,
                         release_id,
                         outcome.error_code or "INVALID_OUTPUT",
                         now_iso,
-                    ],
+                    ]
                 )
-                failures_recorded += 1
+            elif key in done:
+                skipped += 1
+            else:
+                done.add(key)
+                results.append((*key, outcome.output.model_dump_json()))
+        if results:
+            # One statement per chunk, with the per-record columns as parallel lists.
+            conn.execute(
+                sql["insert_results"],
+                [transformation_id, release_id, now_iso, execution_attempt_id]
+                + [list(column) for column in zip(*results, strict=True)],
+            )
+        if failures:
+            conn.executemany(sql["record_failure"], failures)
 
     return WriteSummary(
-        valid_inserted=valid_inserted,
-        valid_skipped_existing=valid_skipped,
-        skipped_erased=skipped_erased,
-        failures_recorded=failures_recorded,
+        valid_inserted=len(results),
+        valid_skipped_existing=skipped,
+        skipped_erased=len(outcomes) - len(live),
+        failures_recorded=len(failures),
     )
 
 

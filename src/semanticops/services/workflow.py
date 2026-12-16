@@ -1137,24 +1137,14 @@ class SemanticOpsService:
             )
         return covered
 
-    def _check_ownership(
-        self, intent_id: str, worker_id: str | None, claim_generation: int | None
-    ) -> None:
-        if worker_id is not None and claim_generation is not None:
-            sqlite_cp.assert_execution_intent_ownership(
-                self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
-            )
-
     def _prepare_attempt(
         self,
         intent: ExecutionIntent,
         resolved: ResolvedRelease,
-        worker_id: str | None,
-        claim_generation: int | None,
+        worker_id: str,
+        claim_generation: int,
     ) -> tuple[ExecutionAttempt, list[PendingRecord]]:
         """Pin the source and estimate only the revisions still missing from this release."""
-        if worker_id is None or claim_generation is None:
-            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
         source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
         snapshot_rows = duckdb_dp.load_snapshot_source_rows(
             self.dp_conn,
@@ -1175,7 +1165,7 @@ class SemanticOpsService:
                 sum(resolved.reserve_micros(p.payload) for p in pending_snapshot)
             ),
             worker_id=worker_id,
-            claim_generation=claim_generation or 0,
+            claim_generation=claim_generation,
             started_at=utc_now(),
         )
         return attempt, pending_snapshot
@@ -1185,17 +1175,23 @@ class SemanticOpsService:
         actor: ActorContext,
         *,
         intent_id: str,
+        worker_id: str,
+        claim_generation: int,
         chunk_size: int = 5,
         classify_fn: Classifier | None = None,
-        worker_id: str | None = None,
-        claim_generation: int | None = None,
         lease_seconds: float = 60.0,
     ) -> ExecutionAttempt:
-        """Execute chunked materialisation from durable intent using frozen manifest fields."""
+        """Materialise a claimed intent in budgeted chunks from its frozen manifest."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
 
-        check_ownership = partial(self._check_ownership, intent_id, worker_id, claim_generation)
+        check_ownership = partial(
+            sqlite_cp.assert_execution_intent_ownership,
+            self.cp_conn,
+            intent_id,
+            worker_id=worker_id,
+            claim_generation=claim_generation,
+        )
         check_ownership()
         plan = sqlite_cp.get_execution_plan(self.cp_conn, intent.execution_plan_id)
         manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
@@ -1219,17 +1215,13 @@ class SemanticOpsService:
             expected_claim_generation=claim_generation,
         )
 
-        renew_lease = (
-            partial(
-                sqlite_cp.renew_execution_intent_lease,
-                self.cp_conn,
-                intent_id,
-                worker_id=worker_id,
-                claim_generation=claim_generation,
-                lease_seconds=lease_seconds,
-            )
-            if worker_id is not None and claim_generation is not None
-            else None
+        renew_lease = partial(
+            sqlite_cp.renew_execution_intent_lease,
+            self.cp_conn,
+            intent_id,
+            worker_id=worker_id,
+            claim_generation=claim_generation,
+            lease_seconds=lease_seconds,
         )
 
         def batches() -> Iterator[list[PendingRecord]]:
@@ -1258,8 +1250,7 @@ class SemanticOpsService:
         )
 
         def reserve_chunk(amount: float) -> bool:
-            if renew_lease is not None:
-                renew_lease()
+            renew_lease()
             accepted, remaining = sqlite_cp.reserve_additional_chunk_budget(
                 self.cp_conn,
                 attempt_id=attempt.attempt_id,
@@ -1308,10 +1299,7 @@ class SemanticOpsService:
             covered = self._check_coverage(live_after, manifest, plan.coverage_tolerance)
 
             finalize(state=AttemptState.SUCCEEDED)
-            if renew_lease is not None:
-                renew_lease()
-            else:
-                sqlite_cp.update_execution_intent_status(self.cp_conn, intent_id, "COMPLETED")
+            renew_lease()
             self._audit(
                 transformation_id=resolved.transformation_id,
                 event_type="MATERIALISATION_SUCCEEDED",
@@ -1382,15 +1370,19 @@ class SemanticOpsService:
         actor: ActorContext,
         *,
         attempt_id: str,
-        worker_id: str | None = None,
-        claim_generation: int | None = None,
+        worker_id: str,
+        claim_generation: int,
     ) -> PublicationRecord:
         """Create durable publication_intent, commit conditionally to DP, and regenerate view."""
         _require_role(actor, {Role.OPERATOR, Role.REVIEWER, Role.EXECUTION}, "publish_attempt")
         attempt = sqlite_cp.get_execution_attempt(self.cp_conn, attempt_id)
 
         check_ownership = partial(
-            self._check_ownership, attempt.execution_intent_id, worker_id, claim_generation
+            sqlite_cp.assert_execution_intent_ownership,
+            self.cp_conn,
+            attempt.execution_intent_id,
+            worker_id=worker_id,
+            claim_generation=claim_generation,
         )
         check_ownership()
         if attempt.state != AttemptState.SUCCEEDED:

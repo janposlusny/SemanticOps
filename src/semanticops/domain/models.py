@@ -158,7 +158,7 @@ class CostLimits(BaseModel):
     max_cost_per_token_usd: float = Field(gt=0, default=0.00001)
     per_request_overhead_tokens: int = Field(ge=0, default=16)
     bound_safety_multiplier: float = Field(ge=1.0, default=1.0)
-    bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (
+    bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (  # noqa: V107 - serialized contract field
         "estimated_conservative"
     )
     cost_bound_assumptions: str = (  # noqa: V107 - serialized contract field
@@ -264,31 +264,10 @@ class TransformationManifest(BaseModel):
 
     release_id: str
     transformation_id: str
-    contract_version: str
     prompt_version: str
     prompt_text: str
-    model_endpoint: str
-    model_revision: str
     inference_config: InferenceConfig
-    pre_processing_version: str
-    post_processing_version: str
-    source_table: str
-    source_record_id: str
-    input_fields: list[FieldSpec]
-    deletion_semantics: DeletionSemantics
-    allowed_models: list[str]
-    inference_param_ranges: InferenceParamRanges
-    coverage_tolerance: float
-    non_published_retention_days: int
-    rollback_policy: RollbackPolicy
-    max_result_retries: int
-    max_cost_per_token_usd: float = 0.00001
-    per_request_overhead_tokens: int = 16
-    bound_safety_multiplier: float = 1.0
-    bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (
-        "estimated_conservative"
-    )
-    production_execution_policy: ProductionExecutionPolicy
+    contract: TransformationContract  # Frozen at submission; governs execution (ADR-0011).
     base_release_id: str | None
     submitted_by: str
     submitted_at: datetime

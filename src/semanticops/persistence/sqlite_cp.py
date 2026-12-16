@@ -166,6 +166,11 @@ def insert_manifest(conn: sqlite3.Connection, manifest: TransformationManifest) 
         sql["insert_manifest"],
         dict(
             manifest,
+            contract_version=manifest.contract.contract_version,
+            pre_processing_version=manifest.contract.pre_processing_version,
+            post_processing_version=manifest.contract.post_processing_version,
+            model_endpoint=manifest.inference_config.model_endpoint,
+            model_revision=manifest.inference_config.model_revision,
             inference_config_json=manifest.inference_config.model_dump_json(),
             manifest_json=manifest.model_dump_json(),
             submitted_at=manifest.submitted_at.isoformat(),

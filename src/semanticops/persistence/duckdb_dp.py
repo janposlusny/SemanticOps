@@ -23,7 +23,6 @@ from semanticops.domain.models import (
     InferenceOutcome,
     PublicationRecord,
     TransformationContract,
-    TransformationManifest,
     utc_now,
 )
 from semanticops.domain.money import micros_to_usd, usd_to_micros_floor
@@ -91,7 +90,7 @@ def init_dp_schema(conn: duckdb.DuckDBPyConnection) -> None:
 
 def ensure_current_results_view(
     conn: duckdb.DuckDBPyConnection,
-    spec: TransformationContract | TransformationManifest,
+    spec: TransformationContract,
 ) -> str:
     """Create or replace contract-generated v_<transformation_id>_current_results view."""
     ddl = build_duckdb_current_results_view_sql(spec)

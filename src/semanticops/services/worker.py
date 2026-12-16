@@ -145,7 +145,7 @@ class ExecutionWorker:
         # A previous worker may have committed the publication before losing its lease.
         existing = committed_publication()
         if existing is not None:
-            duckdb_dp.ensure_current_results_view(self.svc.dp_conn, manifest)
+            duckdb_dp.ensure_current_results_view(self.svc.dp_conn, manifest.contract)
             result = replace(
                 result,
                 attempt_id=existing.execution_attempt_id,

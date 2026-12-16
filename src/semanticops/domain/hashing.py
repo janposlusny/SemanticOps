@@ -13,7 +13,6 @@ from semanticops.domain.models import (
     FieldSpec,
     InferenceConfig,
     TransformationContract,
-    TransformationManifest,
 )
 from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
 from semanticops.sql import databricks_revision, duckdb, duckdb_revision, identifier
@@ -125,7 +124,7 @@ def current_results_view_name(transformation_id: str) -> str:
 
 
 def build_duckdb_current_results_view_sql(
-    spec: TransformationContract | TransformationManifest,
+    spec: TransformationContract,
 ) -> str:
     """Build DuckDB DDL for v_<transformation_id>_current_results (ADR-0002 & ADR-0008)."""
     return duckdb["current_results_view"].format(

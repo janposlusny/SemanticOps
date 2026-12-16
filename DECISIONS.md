@@ -105,4 +105,5 @@ execution, and review gates still read the current registered contract. `release
 the same explicit fields, and the transformation ID is unchanged because source and deletion
 settings keep their values. `manifest_json` changes shape in SQLite `manifests` and DuckDB
 `publication_history`, and older documents no longer parse. As with the removed legacy
-migrations, recreate local stores. No workspace store holds manifests written by this code.
+migrations, recreate local stores. The Delta experiments used scratch tables without
+`manifest_json` and dropped their schema, so no workspace store holds a manifest.

@@ -822,31 +822,30 @@ def reserve_additional_chunk_budget(
     *,
     attempt_id: str,
     execution_plan_id: str,
-    chunk_reserve_usd: float,
+    chunk_micros: int,
     expected_worker_id: str | None = None,
     expected_claim_generation: int | None = None,
-) -> tuple[bool, float]:
-    """Atomically reserve budget for the next chunk against cumulative plan budget."""
-    chunk_micros = usd_to_micros_ceil(chunk_reserve_usd)
+) -> tuple[bool, int]:
+    """Atomically reserve micro-USD for the next chunk against the cumulative plan budget."""
     with transaction(conn, immediate=True):
         reserved, _, _ = _attempt_budget_in_tx(
             conn, attempt_id, expected_worker_id, expected_claim_generation
         )
         remaining_micros = _available_plan_budget_micros(conn, execution_plan_id)
         if chunk_micros > remaining_micros:
-            return False, micros_to_usd(remaining_micros)
+            return False, remaining_micros
 
         conn.execute(sql["reserve_additional_chunk_budget"], (reserved + chunk_micros, attempt_id))
-        return True, micros_to_usd(remaining_micros - chunk_micros)
+        return True, remaining_micros - chunk_micros
 
 
 def settle_chunk_budget(
     conn: sqlite3.Connection,
     *,
     attempt_id: str,
-    released_reserve_usd: float,
-    actual_chunk_spend_usd: float,
-    uncertain_spend_usd: float = 0.0,
+    reserve: int,
+    confirmed: int,
+    uncertain: int = 0,
     settlement_key: str | None = None,
     expected_worker_id: str | None = None,
     expected_claim_generation: int | None = None,
@@ -857,9 +856,9 @@ def settle_chunk_budget(
             conn,
             attempt_id,
             settlement_key,
-            reserve_usd=released_reserve_usd,
-            confirmed_usd=actual_chunk_spend_usd,
-            uncertain_usd=uncertain_spend_usd,
+            reserve=reserve,
+            confirmed=confirmed,
+            uncertain=uncertain,
         )
     if error:
         raise error
@@ -870,12 +869,10 @@ def reconcile_attempt_uncertain_spend(
     *,
     attempt_id: str,
     settlement_key: str,
-    verified_total_chunk_spend_usd: float,
+    verified_micros: int,
 ) -> None:
     with transaction(conn, immediate=True):
-        error = record_chunk(
-            conn, attempt_id, settlement_key, confirmed_usd=verified_total_chunk_spend_usd
-        )
+        error = record_chunk(conn, attempt_id, settlement_key, confirmed=verified_micros)
     if error:
         raise error
 

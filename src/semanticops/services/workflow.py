@@ -1249,32 +1249,35 @@ class SemanticOpsService:
             expected_claim_generation=claim_generation,
         )
 
-        def reserve_chunk(amount: float) -> bool:
+        def reserve_chunk(amount: int) -> bool:
             renew_lease()
             accepted, remaining = sqlite_cp.reserve_additional_chunk_budget(
                 self.cp_conn,
                 attempt_id=attempt.attempt_id,
                 execution_plan_id=plan.plan_id,
-                chunk_reserve_usd=amount,
+                chunk_micros=amount,
                 expected_worker_id=worker_id,
                 expected_claim_generation=claim_generation,
             )
             if not accepted:
                 finalize(
                     state=AttemptState.BUDGET_EXHAUSTED,
-                    error_message=f"Chunk budget ${amount:.6f} exceeds remaining ${remaining:.6f}",
+                    error_message=(
+                        f"Chunk budget ${micros_to_usd(amount):.6f} exceeds remaining "
+                        f"${micros_to_usd(remaining):.6f}"
+                    ),
                 )
                 mark_failed()
             return accepted
 
-        def settle_chunk(index: int, reserve: float, confirmed: float, uncertain: float) -> None:
+        def settle_chunk(index: int, reserve: int, confirmed: int, uncertain: int) -> None:
             sqlite_cp.settle_chunk_budget(
                 self.cp_conn,
                 attempt_id=attempt.attempt_id,
                 settlement_key=f"mat_chunk_{index}",
-                released_reserve_usd=reserve,
-                actual_chunk_spend_usd=confirmed,
-                uncertain_spend_usd=uncertain,
+                reserve=reserve,
+                confirmed=confirmed,
+                uncertain=uncertain,
                 expected_worker_id=worker_id,
                 expected_claim_generation=claim_generation,
             )

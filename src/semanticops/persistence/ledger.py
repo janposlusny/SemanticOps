@@ -8,7 +8,7 @@ import uuid
 import duckdb
 
 from semanticops.domain.models import CostBoundViolationError, utc_now
-from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil
+from semanticops.domain.money import micros_to_usd
 from semanticops.sql import ledger as sql
 
 Connection = sqlite3.Connection | duckdb.DuckDBPyConnection
@@ -25,19 +25,17 @@ def record_chunk(
     owner_id: str,
     key: str | None,
     *,
-    confirmed_usd: float,
-    reserve_usd: float | None = None,
-    uncertain_usd: float = 0.0,
+    confirmed: int,
+    reserve: int | None = None,
+    uncertain: int = 0,
 ) -> CostBoundViolationError | None:
-    """Append usage or a verified replacement. Raise the returned error only after commit."""
-    verifying = reserve_usd is None
+    """Append usage or a verified replacement in micro-USD. Raise the error only after commit."""
+    verifying = reserve is None
     key = key if key is not None else uuid.uuid4().hex
     previous = conn.execute(sql["prior_event"], (owner_id, key)).fetchone()
-    confirmed = usd_to_micros_ceil(confirmed_usd)
-    uncertain = usd_to_micros_ceil(uncertain_usd)
     old_confirmed = old_uncertain = 0
     prior_violation = False
-    if reserve_usd is None:
+    if reserve is None:
         if previous is None:
             raise KeyError(f"Settlement record not found: {owner_id}/{key}")
         kind, reserved, old_confirmed, old_uncertain, prior_violation = previous
@@ -49,7 +47,7 @@ def record_chunk(
             return None
         return _overrun(confirmed + uncertain, reserved)
     else:
-        reserved = usd_to_micros_ceil(reserve_usd)
+        reserved = reserve
 
     now = utc_now().isoformat()
     overrun = confirmed + uncertain > reserved

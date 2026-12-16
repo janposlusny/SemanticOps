@@ -457,15 +457,15 @@ def test_stale_worker_is_fenced_everywhere(tmp_path: Path) -> None:
                 cp,
                 attempt_id=result.attempt_id,
                 execution_plan_id=plan,
-                chunk_reserve_usd=0.01,
+                chunk_micros=10_000,
                 **stale,
             ),
             partial(
                 sqlite_cp.settle_chunk_budget,
                 cp,
                 attempt_id=old.attempt_id,
-                released_reserve_usd=0.02,
-                actual_chunk_spend_usd=0.001,
+                reserve=20_000,
+                confirmed=1_000,
                 **stale,
             ),
             partial(

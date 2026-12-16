@@ -158,13 +158,10 @@ class CostLimits(BaseModel):
     max_cost_per_token_usd: float = Field(gt=0, default=0.00001)
     per_request_overhead_tokens: int = Field(ge=0, default=16)
     bound_safety_multiplier: float = Field(ge=1.0, default=1.0)
-    bound_guarantee: Literal["estimated_conservative", "verified_provider_bound"] = (  # noqa: V107 - serialized contract field
-        "estimated_conservative"
-    )
     cost_bound_assumptions: str = (  # noqa: V107 - serialized contract field
         "Assumes >=1 UTF-8 byte per input token plus per-request chat/JSON framing overhead "
         "and configured max_tokens, without hidden SDK retries exceeding the chunk limit. "
-        "Represents a conservative estimate unless bound_guarantee='verified_provider_bound'. "
+        "This is a conservative estimate, not a provider guarantee. "
         "If actual provider cost exceeds a reservation, actual spend is recorded and "
         "execution halts until re-authorised."
     )

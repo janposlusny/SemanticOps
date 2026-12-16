@@ -41,7 +41,6 @@ cost_limits:
   max_cost_per_token_usd: 0.00001
   per_request_overhead_tokens: 16
   bound_safety_multiplier: 1.0
-  bound_guarantee: estimated_conservative
   cost_bound_assumptions: >-
     Estimated limit assuming UTF-8 bytes >= tokens plus 16 framing/schema tokens
     and configured max_tokens at max_cost_per_token_usd. Not a provider-wide

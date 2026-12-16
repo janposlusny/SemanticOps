@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from semanticops.domain.models import InferenceConfig, SentimentOutput
+from semanticops.domain.models import InferenceConfig, SentimentOutput, TransformationManifest
 from semanticops.inference.fake import InferenceResult, classify_text
 from semanticops.persistence import duckdb_dp
-from semanticops.pipeline import ResolvedRelease, run_production_batch
+from semanticops.pipeline import run_production_batch
 
 
 def classify_conversation(
@@ -19,7 +19,9 @@ def classify_conversation(
     return res.output
 
 
-def _classify_for_semanticops(payload: dict[str, Any], release: ResolvedRelease) -> InferenceResult:
+def _classify_for_semanticops(
+    payload: dict[str, Any], release: TransformationManifest
+) -> InferenceResult:
     return classify_text(
         text="" if payload.get("text") is None else str(payload["text"]),
         language="en" if payload.get("language") is None else str(payload["language"]),

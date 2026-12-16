@@ -90,3 +90,21 @@ its events with its own balance. Verification applies only the difference and pr
 Use one SQLite intents table. Reclaim expired execution claims by generation, charge unresolved
 acceptance reservations as uncertain and reconcile publication against history. Each kind recovers
 according to what can safely be repeated.
+
+## ADR-0011
+
+**Manifest embeds its contract** · 2026-12-16
+
+A manifest stores the whole frozen `TransformationContract` under `contract` instead of copying
+about twenty contract fields beside its own. The model fields `contract_version`,
+`pre_processing_version`, `post_processing_version`, `model_endpoint` and `model_revision`
+duplicated the contract or `inference_config`. They are removed. The SQLite `manifests` columns
+keep their values. Execution and production convergence read the published manifest directly, so
+the separate `ResolvedRelease` projection is removed. `CostLimits.bound_guarantee` labelled the
+cost bound but changed no estimate, reservation or overrun check, so it is removed too. Per
+ADR-0009, the embedded contract governs execution, and review gates still read the current
+registered contract. `release_id` keeps hashing the same explicit fields, and the transformation
+ID is unchanged because source and deletion settings keep their values. `manifest_json` changes
+shape in SQLite `manifests` and DuckDB `publication_history`, and older documents no longer parse.
+As with the removed legacy migrations, recreate local stores. The Delta experiments used scratch
+tables without `manifest_json` and dropped their schema, so no workspace store holds a manifest.

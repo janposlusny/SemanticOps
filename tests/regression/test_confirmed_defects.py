@@ -46,6 +46,7 @@ from tests.support import (
     REPLY,
     TID,
     approved,
+    claim,
     draft,
     open_service,
     publish,
@@ -184,15 +185,15 @@ def test_concurrent_reservations_cannot_overspend(svc: SemanticOpsService, tmp_p
     assert sqlite_cp.create_attempt_and_reserve_budget(svc.cp_conn, attempt, reserve_usd=0)[0]
     barrier = Barrier(2, timeout=10)
 
-    def reserve(amount: float) -> bool:
+    def reserve(amount: int) -> bool:
         with closing(sqlite_cp.connect_cp(tmp_path / "cp.sqlite")) as cp:
             barrier.wait()
             return sqlite_cp.reserve_additional_chunk_budget(
-                cp, attempt_id=attempt.attempt_id, execution_plan_id=plan, chunk_reserve_usd=amount
+                cp, attempt_id=attempt.attempt_id, execution_plan_id=plan, chunk_micros=amount
             )[0]
 
     with ThreadPoolExecutor(2) as pool:
-        assert sum(pool.map(reserve, [0.20, 0.20])) == 1
+        assert sum(pool.map(reserve, [200_000, 200_000])) == 1
     assert sqlite_cp.get_plan_budget_summary(svc.cp_conn, plan) == (0.30, 0.20, 0.10)
 
 
@@ -255,9 +256,9 @@ def test_timeout_preserves_spend_across_chunks(
             dp,
             run_id=run_id,
             settlement_key=key,
-            released_reserve_usd=reserve / 1e6,
-            actual_chunk_spend_usd=confirmed / 1e6,
-            uncertain_spend_usd=uncertain / 1e6,
+            reserve=reserve,
+            confirmed=confirmed,
+            uncertain=uncertain,
         )
         assert daily() == (sum(charges) + uncertain) / 1e6
         for _ in range(2):
@@ -265,7 +266,7 @@ def test_timeout_preserves_spend_across_chunks(
                 dp,
                 run_id=run_id,
                 settlement_key=key,
-                verified_total_chunk_spend_usd=(confirmed + receipt) / 1e6,
+                verified_micros=confirmed + receipt,
             )
             assert daily() == (sum(charges) + receipt) / 1e6
         assert dp.execute(CHUNK_EVENTS, (run_id,)).fetchall() == [
@@ -283,7 +284,10 @@ def test_materialisation_timeout_holds_budget_until_verified(charges: list[int])
         plan, cp = intent.execution_plan_id, svc.cp_conn
         with pytest.raises(TimeoutError):
             svc.run_materialisation_for_intent(
-                ACTORS["exec"], intent_id=intent.intent_id, classify_fn=_timeout(charges)
+                ACTORS["exec"],
+                intent_id=intent.intent_id,
+                classify_fn=_timeout(charges),
+                **claim(svc, intent.intent_id),
             )
         attempt = sqlite_cp.get_latest_attempt_for_plan(cp, plan)
         assert attempt and attempt.state == AttemptState.FAILED
@@ -314,7 +318,7 @@ def test_materialisation_timeout_holds_budget_until_verified(charges: list[int])
                 cp,
                 attempt_id=attempt.attempt_id,
                 settlement_key=key,
-                verified_total_chunk_spend_usd=verified,
+                verified_micros=sum(charges) + 1,
             )
             settled = sqlite_cp.get_execution_attempt(cp, attempt.attempt_id)
             assert settled.uncertain_spend_usd == 0 and settled.recorded_spend_usd == verified
@@ -347,7 +351,13 @@ def test_materialisation_overrun_requires_new_authorisation(
 ) -> None:
     intent = approved(svc, budget=budget)
     plan = intent.execution_plan_id
-    run = partial(svc.run_materialisation_for_intent, ACTORS["exec"], chunk_size=2)
+
+    def run(intent_id: str, **kwargs: Any) -> ExecutionAttempt:
+        owner = claim(svc, intent_id)
+        return svc.run_materialisation_for_intent(
+            ACTORS["exec"], intent_id=intent_id, chunk_size=2, **owner, **kwargs
+        )
+
     retry = partial(svc.retry_materialisation, ACTORS["carol"], plan_id=plan, reason="retry")
     with pytest.raises(CostBoundViolationError, match="exceeded worst-case reservation"):
         run(intent_id=intent.intent_id, classify_fn=Mock(return_value=OVERPRICED))

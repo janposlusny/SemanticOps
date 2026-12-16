@@ -23,10 +23,9 @@ from semanticops.domain.models import (
     InferenceOutcome,
     PublicationRecord,
     TransformationContract,
-    TransformationManifest,
     utc_now,
 )
-from semanticops.domain.money import micros_to_usd, usd_to_micros_ceil, usd_to_micros_floor
+from semanticops.domain.money import micros_to_usd, usd_to_micros_floor
 from semanticops.persistence.ledger import init_ledger, record_chunk
 from semanticops.sql import duckdb as sql
 from semanticops.sql import identifier
@@ -91,7 +90,7 @@ def init_dp_schema(conn: duckdb.DuckDBPyConnection) -> None:
 
 def ensure_current_results_view(
     conn: duckdb.DuckDBPyConnection,
-    spec: TransformationContract | TransformationManifest,
+    spec: TransformationContract,
 ) -> str:
     """Create or replace contract-generated v_<transformation_id>_current_results view."""
     ddl = build_duckdb_current_results_view_sql(spec)
@@ -318,12 +317,11 @@ def reserve_production_chunk_budget(
     run_id: str,
     transformation_id: str,
     spend_date: str,
-    chunk_reserve_usd: float,
+    chunk_micros: int,
     max_cost_per_run: float,
     max_daily_cost: float,
 ) -> bool:
     """Atomically reserve chunk budget against per-run and daily caps in integer micro-USD."""
-    chunk_micros = usd_to_micros_ceil(chunk_reserve_usd)
     max_run_micros = usd_to_micros_floor(max_cost_per_run)
     max_day_micros = usd_to_micros_floor(max_daily_cost)
 
@@ -357,19 +355,14 @@ def settle_production_chunk_budget(
     conn: duckdb.DuckDBPyConnection,
     *,
     run_id: str,
-    released_reserve_usd: float,
-    actual_chunk_spend_usd: float,
-    uncertain_spend_usd: float = 0.0,
+    reserve: int,
+    confirmed: int,
+    uncertain: int = 0,
     settlement_key: str | None = None,
 ) -> None:
     with _transaction(conn):
         error = record_chunk(
-            conn,
-            run_id,
-            settlement_key,
-            reserve_usd=released_reserve_usd,
-            confirmed_usd=actual_chunk_spend_usd,
-            uncertain_usd=uncertain_spend_usd,
+            conn, run_id, settlement_key, reserve=reserve, confirmed=confirmed, uncertain=uncertain
         )
     if error:
         raise error
@@ -380,12 +373,10 @@ def reconcile_production_uncertain_spend(
     *,
     run_id: str,
     settlement_key: str,
-    verified_total_chunk_spend_usd: float,
+    verified_micros: int,
 ) -> None:
     with _transaction(conn):
-        error = record_chunk(
-            conn, run_id, settlement_key, confirmed_usd=verified_total_chunk_spend_usd
-        )
+        error = record_chunk(conn, run_id, settlement_key, confirmed=verified_micros)
     if error:
         raise error
 

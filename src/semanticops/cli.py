@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import sqlite3
 import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import DEFAULT, patch
 
 from semanticops.domain.invariants import assert_invariants
 from semanticops.domain.models import (
@@ -20,6 +20,7 @@ from semanticops.domain.models import (
     TransformationContract,
     local_identities,
 )
+from semanticops.inference.fake import InferenceResult, classify_text
 from semanticops.persistence import duckdb_dp, sqlite_cp
 from semanticops.services.worker import ExecutionWorker
 from semanticops.services.workflow import (
@@ -82,8 +83,9 @@ def _publish_baseline(
         evidence_id=evidence.evidence_id,
         reason=reason,
     )
-    attempt = svc.run_materialisation_for_intent(ids["exec"], intent_id=intent.intent_id)
-    pub = svc.publish_attempt(ids["carol"], attempt_id=attempt.attempt_id)
+    ExecutionWorker(svc).process_once(intent_id=intent.intent_id)
+    pub = duckdb_dp.get_current_publication(svc.dp_conn, contract.transformation_id)
+    assert pub is not None and pub.release_id == manifest.release_id
     assert_invariants(svc.cp_conn, svc.dp_conn, contract)
     return pub
 
@@ -92,7 +94,7 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
     """Execute Milestone A 8-step business-value lifecycle without UI."""
     contract = _reset_demo(data_dir)
     ids = local_identities()
-    alice, bob, carol, exec_sp = ids["alice"], ids["bob"], ids["carol"], ids["exec"]
+    alice, bob, carol = ids["alice"], ids["bob"], ids["carol"]
 
     with closing(_open_service(data_dir, enable_mlflow)) as svc:
         svc.register_contract(carol, contract)
@@ -180,14 +182,16 @@ def run_milestone_a_demo(data_dir: Path, *, enable_mlflow: bool = True) -> None:
             f"(authorisation={auth2.authorisation_id})."
         )
 
-        att2 = svc.run_materialisation_for_intent(exec_sp, intent_id=intent2.intent_id)
-        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+        run = ExecutionWorker(svc).process_once(intent_id=intent2.intent_id)
+        assert run.attempt_id is not None
+        att2 = sqlite_cp.get_execution_attempt(svc.cp_conn, run.attempt_id)
         print(
             f"[Step 6] Materialisation attempt {att2.attempt_id} {att2.state.value} "
             f"(snapshot={att2.source_snapshot_ref}, spend=${att2.recorded_spend_usd:.5f})."
         )
 
-        pub2 = svc.publish_attempt(carol, attempt_id=att2.attempt_id)
+        pub2 = duckdb_dp.get_current_publication(svc.dp_conn, contract.transformation_id)
+        assert pub2 is not None and pub2.release_id == m2.release_id
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
         print(
             f"[Step 7] Published generation {pub2.generation} "
@@ -230,7 +234,7 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
         pub1 = _publish_baseline(svc, contract, reason="Initial baseline release")
         print(f"[Setup] Published generation {pub1.generation} (release={pub1.release_id}).")
 
-        # Submit Gen 2 candidate with tight plan budget ($0.036 -> chunk 1 fits, retry hits cap).
+        # Tight plan budget: $0.040 fits two chunks, but not a retry after an uncertain charge.
         d2 = svc.create_draft(
             alice,
             transformation_id=contract.transformation_id,
@@ -238,7 +242,7 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
             inference_config=_DEMO_CONFIG,
         )
         m2, ev2, p2 = svc.submit_manifest_and_plan(
-            alice, draft_id=d2.draft_id, authorised_budget_usd=0.036
+            alice, draft_id=d2.draft_id, authorised_budget_usd=0.040
         )
         _, i2 = svc.approve_manifest(
             bob,
@@ -249,10 +253,16 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
         )
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
 
-        # 1. Mid-materialisation crash + mid-run source correction, late arrival, erasure.
-        def interrupt_after_first_chunk(*_args: object, **_kwargs: object) -> object:
-            if reservation.call_count == 1:
-                return DEFAULT
+        # 1. The provider dies once chunk 1 is committed while sources change under the attempt.
+        def crash_after_first_chunk(
+            text: str, language: str, prompt_text: str, config: InferenceConfig
+        ) -> InferenceResult:
+            if not duckdb_dp.get_committed_result_keys(
+                svc.dp_conn, contract.transformation_id, m2.release_id
+            ):
+                return classify_text(
+                    text=text, language=language, prompt_text=prompt_text, config=config
+                )
             duckdb_dp.update_source_conversation(
                 svc.dp_conn,
                 conversation_id="conv_015",
@@ -270,37 +280,30 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
                 "[Failure 1a/3] Injected mid-run correction (conv_015), late arrival "
                 "(conv_021), and GDPR erasure (conv_019) while materialisation running."
             )
+            raise InterruptedError("Simulated crash after the first chunk")
 
-            raise InterruptedError("Simulated crash after first chunk")
-
-        try:
-            with patch.object(
-                sqlite_cp,
-                "reserve_additional_chunk_budget",
-                wraps=sqlite_cp.reserve_additional_chunk_budget,
-                side_effect=interrupt_after_first_chunk,
-            ) as reservation:
-                svc.run_materialisation_for_intent(exec_sp, intent_id=i2.intent_id, chunk_size=5)
-            raise AssertionError("Expected interruption mid-materialisation")
-        except InterruptedError as exc:
-            assert_invariants(svc.cp_conn, svc.dp_conn, contract)
-            committed = duckdb_dp.get_committed_result_keys(
-                svc.dp_conn, contract.transformation_id, m2.release_id
-            )
-            print(f"[Failure 1b] {exc}; {len(committed)} committed chunk-1 results preserved.")
+        worker = ExecutionWorker(svc, lease_seconds=0)
+        crashed = worker.process_once(intent_id=i2.intent_id, classify_fn=crash_after_first_chunk)
+        assert crashed.attempt_id is None and crashed.error_message
+        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+        committed = duckdb_dp.get_committed_result_keys(
+            svc.dp_conn, contract.transformation_id, m2.release_id
+        )
+        print(
+            f"[Failure 1b] {crashed.error_message}; {len(committed)} committed chunk-1 results "
+            "preserved, the in-flight call charged as uncertain spend."
+        )
 
         # 2 & 4. Retry hits BUDGET_EXHAUSTED on remaining chunks -> authorise extra budget.
         retry_intent = svc.retry_materialisation(
             carol, plan_id=p2.plan_id, reason="Retry after mid-run crash"
         )
-        att_exhausted = svc.run_materialisation_for_intent(
-            exec_sp, intent_id=retry_intent.intent_id, chunk_size=5
-        )
-        assert att_exhausted.state == AttemptState.BUDGET_EXHAUSTED
+        exhausted = worker.process_once(intent_id=retry_intent.intent_id)
+        assert exhausted.attempt_state == AttemptState.BUDGET_EXHAUSTED
         assert_invariants(svc.cp_conn, svc.dp_conn, contract)
         print(
-            f"[Failure 4a] Attempt {att_exhausted.attempt_id} stopped cleanly with "
-            f"{att_exhausted.state.value}."
+            f"[Failure 4a] Attempt {exhausted.attempt_id} stopped cleanly with "
+            f"{exhausted.attempt_state.value}."
         )
 
         svc.authorise_budget_extension(
@@ -312,39 +315,43 @@ def run_milestone_b_failures_demo(data_dir: Path, *, enable_mlflow: bool = True)
         retry_intent_2 = svc.retry_materialisation(
             carol, plan_id=p2.plan_id, reason="Continue after budget authorisation"
         )
-        att2 = svc.run_materialisation_for_intent(
-            exec_sp, intent_id=retry_intent_2.intent_id, chunk_size=5
-        )
-        assert att2.state == AttemptState.SUCCEEDED
-        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
-        print(
-            f"[Failure 2/4b] Retry attempt {att2.attempt_id} {att2.state.value} "
-            f"(catch-up processed conv_015 & conv_021; conv_019 erased)."
-        )
 
-        # 1c & 2b. Crash between publication_history commit (Gen 2) and CP confirmation + reconcile.
+        # 1c & 2b. The retry commits generation 2, then the control plane refuses the
+        # confirmation. Only a publication confirmation sets intents.finished_at here.
         try:
-            with patch.object(
-                sqlite_cp,
-                "update_publication_intent_status",
-                side_effect=InterruptedError(
-                    "Simulated crash after DP commit before CP confirmation"
-                ),
-            ):
-                svc.publish_attempt(carol, attempt_id=att2.attempt_id)
+            svc.cp_conn.set_authorizer(
+                lambda action, table, column, *_: (
+                    sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_UPDATE
+                    and (table, column) == ("intents", "finished_at")
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            worker.process_once(intent_id=retry_intent_2.intent_id)
             raise AssertionError("Expected interruption after publication write")
-        except InterruptedError as exc:
+        except sqlite3.DatabaseError as exc:
+            svc.cp_conn.set_authorizer(None)
+            refusal = str(exc)
+            att2 = sqlite_cp.get_latest_attempt_for_plan(svc.cp_conn, p2.plan_id)
+            assert att2 is not None and att2.state == AttemptState.SUCCEEDED
+            print(
+                f"[Failure 2/4b] Retry attempt {att2.attempt_id} {att2.state.value} "
+                f"(catch-up processed conv_015 & conv_021; conv_019 erased)."
+            )
             pending_pub = duckdb_dp.get_current_publication(svc.dp_conn, contract.transformation_id)
             assert pending_pub is not None and pending_pub.generation == 2
             reconciled = svc.reconcile_publication_intent(
                 carol, publication_id=pending_pub.publication_id
             )
             assert reconciled.status == "CONFIRMED"
-            assert_invariants(svc.cp_conn, svc.dp_conn, contract)
-            print(
-                f"[Failure 1c/2b] {exc}; reconciled publication_id={reconciled.publication_id} "
-                f"-> {reconciled.status} (gen={pending_pub.generation})."
-            )
+        resumed = worker.process_once()
+        assert resumed.reconciled_existing_publication
+        assert_invariants(svc.cp_conn, svc.dp_conn, contract)
+        print(
+            f"[Failure 1c/2b] Control plane refused the confirmation ({refusal}); reconciled "
+            f"publication_id={reconciled.publication_id} -> {reconciled.status} "
+            f"(gen={pending_pub.generation}); the worker resumed without re-running inference."
+        )
 
         # 5. Post-publish production convergence without changing generation.
         duckdb_dp.insert_late_arrival(
@@ -445,8 +452,7 @@ def main(argv: list[str] | None = None) -> int:
         demo(args.data_dir, enable_mlflow=not args.no_mlflow)
         return 0
     if args.command == "worker":
-        data_dir: Path = args.data_dir
-        svc = _open_service(data_dir, enable_mlflow=not args.no_mlflow)
+        svc = _open_service(args.data_dir, enable_mlflow=not args.no_mlflow)
         try:
             worker = ExecutionWorker(
                 svc,
@@ -465,7 +471,9 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"Worker {worker.worker_id}: no pending/expired intents.")
                 return 0
-            print(f"Worker {worker.worker_id} polling {data_dir} every {args.poll_interval}s...")
+            print(
+                f"Worker {worker.worker_id} polling {args.data_dir} every {args.poll_interval}s..."
+            )
             worker.run_forever(poll_interval=args.poll_interval)
         except KeyboardInterrupt:
             return 0

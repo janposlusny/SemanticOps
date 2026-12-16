@@ -67,7 +67,7 @@ from semanticops.persistence import duckdb_dp, mlflow_local, sqlite_cp
 from semanticops.persistence.duckdb_dp import WriteSummary
 from semanticops.pipeline import (
     PendingRecord,
-    ResolvedRelease,
+    reserve_micros,
     run_chunks,
     run_production_batch,
     run_production_records,
@@ -113,7 +113,7 @@ def _classify(
 
 
 def _classify_record(
-    payload: dict[str, Any], release: ResolvedRelease, infer: Classifier = _classify
+    payload: dict[str, Any], release: TransformationManifest, infer: Classifier = _classify
 ) -> InferenceResult:
     return infer(
         str(payload.get("text") or ""),
@@ -729,29 +729,10 @@ class SemanticOpsService:
                 manifest = TransformationManifest(
                     release_id=release_id,
                     transformation_id=contract.transformation_id,
-                    contract_version=contract.contract_version,
                     prompt_version=f"pv_{release_id[:8]}",
                     prompt_text=draft.prompt_text,
-                    model_endpoint=draft.inference_config.model_endpoint,
-                    model_revision=draft.inference_config.model_revision,
                     inference_config=draft.inference_config,
-                    pre_processing_version=contract.pre_processing_version,
-                    post_processing_version=contract.post_processing_version,
-                    source_table=contract.source_table,
-                    source_record_id=contract.source_record_id,
-                    input_fields=contract.input_fields,
-                    deletion_semantics=contract.deletion_semantics,
-                    allowed_models=contract.allowed_models,
-                    inference_param_ranges=contract.inference_param_ranges,
-                    coverage_tolerance=contract.coverage_tolerance,
-                    non_published_retention_days=contract.non_published_retention_days,
-                    rollback_policy=contract.rollback_policy,
-                    max_result_retries=contract.max_result_retries,
-                    max_cost_per_token_usd=contract.cost_limits.max_cost_per_token_usd,
-                    per_request_overhead_tokens=contract.cost_limits.per_request_overhead_tokens,
-                    bound_safety_multiplier=contract.cost_limits.bound_safety_multiplier,
-                    bound_guarantee=contract.cost_limits.bound_guarantee,
-                    production_execution_policy=contract.production_execution_policy,
+                    contract=contract,
                     base_release_id=base_release_id,
                     submitted_by=actor.user_id,
                     submitted_at=now,
@@ -1094,22 +1075,24 @@ class SemanticOpsService:
     def _live_rows(self, manifest: TransformationManifest) -> list[duckdb_dp.SourceRow]:
         return duckdb_dp.load_live_source_rows(
             self.dp_conn,
-            source_table=manifest.source_table,
-            source_record_id=manifest.source_record_id,
-            input_fields=manifest.input_fields,
-            deletion_semantics=manifest.deletion_semantics,
+            source_table=manifest.contract.source_table,
+            source_record_id=manifest.contract.source_record_id,
+            input_fields=manifest.contract.input_fields,
+            deletion_semantics=manifest.contract.deletion_semantics,
         )
 
     def _missing_records(
-        self, rows: list[duckdb_dp.SourceRow], release: ResolvedRelease
+        self, rows: list[duckdb_dp.SourceRow], release: TransformationManifest
     ) -> list[PendingRecord]:
         """Pinned and rollback releases cannot use the current publication's view."""
         keys = self.dp_conn, release.transformation_id, release.release_id
         skip = duckdb_dp.get_committed_result_keys(*keys)
-        skip.update(duckdb_dp.get_exhausted_failure_keys(*keys, release.max_result_retries))
+        skip.update(
+            duckdb_dp.get_exhausted_failure_keys(*keys, release.contract.max_result_retries)
+        )
         pending = []
         for row in rows:
-            revision = compute_input_revision(row.payload, release.input_fields)
+            revision = compute_input_revision(row.payload, release.contract.input_fields)
             if (row.record_id, revision) not in skip:
                 pending.append(PendingRecord(row.record_id, revision, row.payload))
         return pending
@@ -1126,7 +1109,8 @@ class SemanticOpsService:
             self.dp_conn, manifest.transformation_id, manifest.release_id
         )
         covered = sum(
-            (row.record_id, compute_input_revision(row.payload, manifest.input_fields)) in committed
+            (row.record_id, compute_input_revision(row.payload, manifest.contract.input_fields))
+            in committed
             for row in rows
         )
         missing_ratio = (len(rows) - covered) / len(rows) if rows else 0.0
@@ -1137,30 +1121,20 @@ class SemanticOpsService:
             )
         return covered
 
-    def _check_ownership(
-        self, intent_id: str, worker_id: str | None, claim_generation: int | None
-    ) -> None:
-        if worker_id is not None and claim_generation is not None:
-            sqlite_cp.assert_execution_intent_ownership(
-                self.cp_conn, intent_id, worker_id=worker_id, claim_generation=claim_generation
-            )
-
     def _prepare_attempt(
         self,
         intent: ExecutionIntent,
-        resolved: ResolvedRelease,
-        worker_id: str | None,
-        claim_generation: int | None,
+        resolved: TransformationManifest,
+        worker_id: str,
+        claim_generation: int,
     ) -> tuple[ExecutionAttempt, list[PendingRecord]]:
         """Pin the source and estimate only the revisions still missing from this release."""
-        if worker_id is None or claim_generation is None:
-            sqlite_cp.update_execution_intent_status(self.cp_conn, intent.intent_id, "DISPATCHED")
         source_ver = duckdb_dp.get_latest_source_version(self.dp_conn)
         snapshot_rows = duckdb_dp.load_snapshot_source_rows(
             self.dp_conn,
-            source_table=resolved.source_table,
-            source_record_id=resolved.source_record_id,
-            input_fields=resolved.input_fields,
+            source_table=resolved.contract.source_table,
+            source_record_id=resolved.contract.source_record_id,
+            input_fields=resolved.contract.input_fields,
             source_version=source_ver,
         )
         pending_snapshot = self._missing_records(snapshot_rows, resolved)
@@ -1172,10 +1146,10 @@ class SemanticOpsService:
             release_id=resolved.release_id,
             source_snapshot_ref=f"source_version:{source_ver}",
             estimated_cost_usd=micros_to_usd(
-                sum(resolved.reserve_micros(p.payload) for p in pending_snapshot)
+                sum(reserve_micros(resolved, p.payload) for p in pending_snapshot)
             ),
             worker_id=worker_id,
-            claim_generation=claim_generation or 0,
+            claim_generation=claim_generation,
             started_at=utc_now(),
         )
         return attempt, pending_snapshot
@@ -1185,21 +1159,26 @@ class SemanticOpsService:
         actor: ActorContext,
         *,
         intent_id: str,
+        worker_id: str,
+        claim_generation: int,
         chunk_size: int = 5,
         classify_fn: Classifier | None = None,
-        worker_id: str | None = None,
-        claim_generation: int | None = None,
         lease_seconds: float = 60.0,
     ) -> ExecutionAttempt:
-        """Execute chunked materialisation from durable intent using frozen manifest fields."""
+        """Materialise a claimed intent in budgeted chunks from its frozen manifest."""
         _require_role(actor, {Role.EXECUTION, Role.OPERATOR}, "run_materialisation_for_intent")
         intent = sqlite_cp.get_execution_intent(self.cp_conn, intent_id)
 
-        check_ownership = partial(self._check_ownership, intent_id, worker_id, claim_generation)
+        check_ownership = partial(
+            sqlite_cp.assert_execution_intent_ownership,
+            self.cp_conn,
+            intent_id,
+            worker_id=worker_id,
+            claim_generation=claim_generation,
+        )
         check_ownership()
         plan = sqlite_cp.get_execution_plan(self.cp_conn, intent.execution_plan_id)
         manifest = sqlite_cp.get_manifest(self.cp_conn, plan.release_id)
-        resolved = ResolvedRelease.from_manifest(manifest)
 
         if manifest.state != ManifestState.APPROVED:
             raise StateTransitionError(
@@ -1208,7 +1187,7 @@ class SemanticOpsService:
             )
 
         attempt, pending_snapshot = self._prepare_attempt(
-            intent, resolved, worker_id, claim_generation
+            intent, manifest, worker_id, claim_generation
         )
         mark_failed = partial(
             sqlite_cp.update_execution_intent_status,
@@ -1219,23 +1198,19 @@ class SemanticOpsService:
             expected_claim_generation=claim_generation,
         )
 
-        renew_lease = (
-            partial(
-                sqlite_cp.renew_execution_intent_lease,
-                self.cp_conn,
-                intent_id,
-                worker_id=worker_id,
-                claim_generation=claim_generation,
-                lease_seconds=lease_seconds,
-            )
-            if worker_id is not None and claim_generation is not None
-            else None
+        renew_lease = partial(
+            sqlite_cp.renew_execution_intent_lease,
+            self.cp_conn,
+            intent_id,
+            worker_id=worker_id,
+            claim_generation=claim_generation,
+            lease_seconds=lease_seconds,
         )
 
         def batches() -> Iterator[list[PendingRecord]]:
             yield pending_snapshot
             # Read live data only after every snapshot chunk has been committed.
-            yield self._missing_records(self._live_rows(manifest), resolved)
+            yield self._missing_records(self._live_rows(manifest), manifest)
 
         # Start with zero reserved. Each chunk reserves independently.
         ok_init, _ = sqlite_cp.create_attempt_and_reserve_budget(
@@ -1257,33 +1232,35 @@ class SemanticOpsService:
             expected_claim_generation=claim_generation,
         )
 
-        def reserve_chunk(amount: float) -> bool:
-            if renew_lease is not None:
-                renew_lease()
+        def reserve_chunk(amount: int) -> bool:
+            renew_lease()
             accepted, remaining = sqlite_cp.reserve_additional_chunk_budget(
                 self.cp_conn,
                 attempt_id=attempt.attempt_id,
                 execution_plan_id=plan.plan_id,
-                chunk_reserve_usd=amount,
+                chunk_micros=amount,
                 expected_worker_id=worker_id,
                 expected_claim_generation=claim_generation,
             )
             if not accepted:
                 finalize(
                     state=AttemptState.BUDGET_EXHAUSTED,
-                    error_message=f"Chunk budget ${amount:.6f} exceeds remaining ${remaining:.6f}",
+                    error_message=(
+                        f"Chunk budget ${micros_to_usd(amount):.6f} exceeds remaining "
+                        f"${micros_to_usd(remaining):.6f}"
+                    ),
                 )
                 mark_failed()
             return accepted
 
-        def settle_chunk(index: int, reserve: float, confirmed: float, uncertain: float) -> None:
+        def settle_chunk(index: int, reserve: int, confirmed: int, uncertain: int) -> None:
             sqlite_cp.settle_chunk_budget(
                 self.cp_conn,
                 attempt_id=attempt.attempt_id,
                 settlement_key=f"mat_chunk_{index}",
-                released_reserve_usd=reserve,
-                actual_chunk_spend_usd=confirmed,
-                uncertain_spend_usd=uncertain,
+                reserve=reserve,
+                confirmed=confirmed,
+                uncertain=uncertain,
                 expected_worker_id=worker_id,
                 expected_claim_generation=claim_generation,
             )
@@ -1291,7 +1268,7 @@ class SemanticOpsService:
         try:
             result = run_chunks(
                 self.dp_conn,
-                resolved,
+                manifest,
                 batches(),
                 run_id=attempt.attempt_id,
                 chunk_size=chunk_size,
@@ -1308,17 +1285,14 @@ class SemanticOpsService:
             covered = self._check_coverage(live_after, manifest, plan.coverage_tolerance)
 
             finalize(state=AttemptState.SUCCEEDED)
-            if renew_lease is not None:
-                renew_lease()
-            else:
-                sqlite_cp.update_execution_intent_status(self.cp_conn, intent_id, "COMPLETED")
+            renew_lease()
             self._audit(
-                transformation_id=resolved.transformation_id,
+                transformation_id=manifest.transformation_id,
                 event_type="MATERIALISATION_SUCCEEDED",
                 actor=actor,
                 object_id=attempt.attempt_id,
                 details={
-                    "release_id": resolved.release_id,
+                    "release_id": manifest.release_id,
                     "snapshot_ref": attempt.source_snapshot_ref,
                     "covered": covered,
                     "total_live": len(live_after),
@@ -1382,15 +1356,19 @@ class SemanticOpsService:
         actor: ActorContext,
         *,
         attempt_id: str,
-        worker_id: str | None = None,
-        claim_generation: int | None = None,
+        worker_id: str,
+        claim_generation: int,
     ) -> PublicationRecord:
         """Create durable publication_intent, commit conditionally to DP, and regenerate view."""
         _require_role(actor, {Role.OPERATOR, Role.REVIEWER, Role.EXECUTION}, "publish_attempt")
         attempt = sqlite_cp.get_execution_attempt(self.cp_conn, attempt_id)
 
         check_ownership = partial(
-            self._check_ownership, attempt.execution_intent_id, worker_id, claim_generation
+            sqlite_cp.assert_execution_intent_ownership,
+            self.cp_conn,
+            attempt.execution_intent_id,
+            worker_id=worker_id,
+            claim_generation=claim_generation,
         )
         check_ownership()
         if attempt.state != AttemptState.SUCCEEDED:
@@ -1423,7 +1401,7 @@ class SemanticOpsService:
             check_ownership()
             committed = duckdb_dp.commit_publication(self.dp_conn, pub_record)
             # Regenerate view from the newly published frozen manifest.
-            duckdb_dp.ensure_current_results_view(self.dp_conn, manifest)
+            duckdb_dp.ensure_current_results_view(self.dp_conn, manifest.contract)
         except StaleOwnershipError:
             sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, "FAILED")
             raise
@@ -1466,7 +1444,7 @@ class SemanticOpsService:
                 latest_manifest = TransformationManifest.model_validate_json(
                     latest_pub.manifest_json
                 )
-                duckdb_dp.ensure_current_results_view(self.dp_conn, latest_manifest)
+                duckdb_dp.ensure_current_results_view(self.dp_conn, latest_manifest.contract)
             new_status = "CONFIRMED"
             details = {"committed_generation": found.generation}
         else:
@@ -1515,7 +1493,9 @@ class SemanticOpsService:
             )
         target_pub = target_pubs[-1]
         target_manifest = TransformationManifest.model_validate_json(target_pub.manifest_json)
-        _require_role(actor, target_manifest.rollback_policy.allowed_roles, "rollback_to_release")
+        _require_role(
+            actor, target_manifest.contract.rollback_policy.allowed_roles, "rollback_to_release"
+        )
 
         effective_now = now_override or utc_now()
         pub_time = (
@@ -1525,8 +1505,8 @@ class SemanticOpsService:
         )
         age_days = (effective_now - pub_time).total_seconds() / 86400.0
         max_window = min(
-            target_manifest.rollback_policy.window_days,
-            target_manifest.non_published_retention_days,
+            target_manifest.contract.rollback_policy.window_days,
+            target_manifest.contract.non_published_retention_days,
         )
         if age_days > max_window:
             raise ValidationPolicyError(
@@ -1547,12 +1527,11 @@ class SemanticOpsService:
         )
         sqlite_cp.save_authorisation(self.cp_conn, auth)
 
-        resolved = ResolvedRelease.from_manifest(target_manifest)
-        missing = self._missing_records(self._live_rows(target_manifest), resolved)
+        missing = self._missing_records(self._live_rows(target_manifest), target_manifest)
         if missing:
             result = run_production_records(
                 self.dp_conn,
-                resolved,
+                target_manifest,
                 missing,
                 classify_fn=partial(_classify_record, infer=classify_fn),
             )
@@ -1563,14 +1542,14 @@ class SemanticOpsService:
         self._check_coverage(
             self._live_rows(target_manifest),
             target_manifest,
-            target_manifest.coverage_tolerance,
+            target_manifest.contract.coverage_tolerance,
             label="Rollback coverage",
         )
 
         pub_record = self._prepare_publication(actor, target_manifest, auth, expected_generation)
         publication_id = pub_record.publication_id
         committed = duckdb_dp.commit_publication(self.dp_conn, pub_record)
-        duckdb_dp.ensure_current_results_view(self.dp_conn, target_manifest)
+        duckdb_dp.ensure_current_results_view(self.dp_conn, target_manifest.contract)
         sqlite_cp.update_publication_intent_status(self.cp_conn, publication_id, "CONFIRMED")
         self._audit(
             transformation_id=transformation_id,

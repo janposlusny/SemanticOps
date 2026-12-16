@@ -191,22 +191,24 @@ SELECT input_record_id, input_revision
 FROM result_failures
 WHERE transformation_id = ? AND release_id = ? AND retry_count >= ?;
 
--- name: erased_ids
-SELECT input_record_id FROM erased_records;
+-- name: writable_ids
+SELECT o.id FROM unnest(?::VARCHAR[]) AS o (id)
+WHERE
+    o.id IN (SELECT src.{source_record_id} FROM {source_table} AS src {where_sql})
+    AND o.id NOT IN (SELECT input_record_id FROM erased_records);
 
--- name: live_ids
-SELECT src.{source_record_id} FROM {source_table} src {where_sql};
+-- name: existing_results
+SELECT input_record_id, input_revision FROM results
+WHERE
+    transformation_id = ? AND release_id = ?
+    AND input_record_id IN (SELECT unnest(?::VARCHAR[]));
 
--- name: result_exists
-SELECT 1 FROM results
-WHERE transformation_id = ? AND input_record_id = ?
-  AND input_revision = ? AND release_id = ?;
-
--- name: insert_result
+-- name: insert_results
 INSERT INTO results (
-    transformation_id, input_record_id, input_revision, release_id,
-    result_json, processed_at, execution_attempt_id
-) VALUES (?, ?, ?, ?, ?, ?, ?)
+    transformation_id, release_id, processed_at, execution_attempt_id,
+    input_record_id, input_revision, result_json
+)
+SELECT ?, ?, ?, ?, unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[])
 ON CONFLICT DO NOTHING;
 
 -- name: record_failure

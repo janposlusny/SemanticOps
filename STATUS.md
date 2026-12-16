@@ -4,7 +4,7 @@ Last reviewed 2026-12-16. [Decisions](DECISIONS.md) describe the design. This pa
 
 ## Verified locally
 
-Run `scripts/check.sh` from the checkout. The latest local run passed 50 tests, strict mypy, the
+Run `scripts/check.sh` from the checkout. The latest local run passed 51 tests, strict mypy, the
 import and size checks, Vulture, prek and both CLI demos. Local pytest with the CI profile covered
 88.74% of the package including the Streamlit module. The suite does not drive the UI.
 
